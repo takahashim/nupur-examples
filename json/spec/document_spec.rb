@@ -37,6 +37,15 @@ RSpec.describe "NupurJSON.load" do
     expect(d["a"].keys).to eq([])
   end
 
+  it "answers an Enumerator from each without a block" do
+    d = NupurJSON.load('{"a":[1,2],"b":3}')
+    e = d.each
+    expect(e).to be_a(Enumerator)
+    expect(e.next.first).to eq("a")
+    expect(d["a"].each.to_a).to eq([1, 2])
+    expect(d["a"].each_with_index.to_a).to eq([[1, 0], [2, 1]])
+  end
+
   it "is Enumerable over elements and pairs" do
     d = NupurJSON.load('{"a":[1,{"x":2}],"b":"s"}')
     expect(d["a"].map { |v| v.is_a?(NupurJSON::Node) ? v.to_ruby : v }).to eq([1, { "x" => 2 }])

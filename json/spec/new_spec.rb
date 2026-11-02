@@ -49,6 +49,12 @@ RSpec.describe "NupurJSON::Document.new" do
     end
   end
 
+  it "is a method of the class alone" do
+    expect(NupurJSON::Document.singleton_methods(false)).to include(:new)
+    expect(NupurJSON::Document.private_instance_methods(false)).not_to include(:new)
+    expect { NupurJSON::Document.new }.to raise_error(ArgumentError)
+  end
+
   it "is a scalar document when the value is a scalar" do
     expect(NupurJSON::Document.new(12).to_json).to eq("12")
     expect(NupurJSON::Document.new("s").raw_json).to eq('"s"')

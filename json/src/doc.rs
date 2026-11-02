@@ -75,7 +75,7 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
 /// one walk that writes it as `NupurJSON.generate(obj)` does - the text
 /// becomes the source, with the tape recorded beside it, so nothing is
 /// parsed again (but what a `to_json` of the caller's answers).
-pub fn new(ruby: &Ruby, value: Value) -> Result<Value, Error> {
+pub fn new(ruby: &Ruby, _class: Value, value: Value) -> Result<Value, Error> {
     wrap_tape(ruby, crate::edit::value_tape(ruby, value)?)
 }
 
@@ -290,6 +290,10 @@ pub fn keys(ruby: &Ruby, this: Value) -> Result<Value, Error> {
 /// `#each`: an array's elements, or an object's `[key, value]` pairs, to
 /// the block - a container as a `Node`.
 pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
+    /* No block: an Enumerator over `each`, as Ruby's own `each` answers. */
+    if !nupur::rb::method::block_given(ruby) {
+        return nupur::build::enumerator(ruby, this, "each");
+    }
     let (doc, doc_value, at) = resolve(this)?;
     let tape = &doc.data().tape;
     let (len, object) = match tape.entries().get(at) {
