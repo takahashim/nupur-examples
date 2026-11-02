@@ -52,14 +52,18 @@ These are on Makiri's branch `nupur-json-prereqs`.
   own invariant: making a `&str` of them means validating them again (a
   cost on every String) or `unsafe`, so it uses `utf8_str_trusting` and
   Ruby scans when it needs to.
-- **No cache in front of key interning.** json keeps one; Nupur's
-  `interned_utf8` asks Ruby's fstring table each time.
 
-- **A Fixnum is told from a Bignum by `has_class`.** A Fixnum is an
-  immediate, so it has no header and `has_class(class_integer())` is false
-  for it. That works, but it reads as a trick: an `Integer::is_fixnum`
-  would say what it means.
+## The extension's to keep
+
+- **A cache in front of key interning.** The parser keeps its own (256
+  slots, for one parse, on the stack where the GC sees it). One in Nupur
+  would have to keep Ruby values alive between calls, for a saving the
+  extension already has.
 - **The output is copied once more than it needs to be.** The generator
-  writes into a `Vec<u8>`, and `utf8_str` copies it into the String.
-  `utf8_str_filled` writes in place but needs the length up front, which a
-  generator does not know.
+  writes into a `Vec<u8>` that is then copied into the String. Measured on
+  twitter.json, the copy is 11 µs of a 591 µs `generate` (1.9%); writing
+  into a growing Ruby String instead would need an `unsafe` writer over its
+  buffer, not worth that.
+- **Telling a Fixnum from a Bignum.** `Value::kind` answers `Fixnum` and
+  `Bignum` apart, which is what the generator dispatches on; no
+  `Integer::is_fixnum` is needed.
