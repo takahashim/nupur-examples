@@ -67,7 +67,7 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     } else {
         crate::tape::parse(copy, probe)
     }
-    .map_err(|e| parser_error(e.0))?;
+    .map_err(crate::errors::tape_error)?;
     wrap_tape(ruby, tape)
 }
 
@@ -128,7 +128,7 @@ fn resolve(this: Value) -> Result<(nupur::typed::Typed<Doc, 0>, Value, usize), E
 
 /// The value at `i` as Ruby sees it: a scalar made, a container a `Node`.
 fn node_or_value(ruby: &Ruby, doc_value: Value, tape: &Tape, i: usize) -> Result<Value, Error> {
-    match tape.entries.get(i) {
+    match tape.entries().get(i) {
         Some(Entry::Array { .. } | Entry::Object { .. }) => {
             let class = NODE_CLASS.defined(ruby)?;
             let index = u32::try_from(i)
@@ -152,14 +152,41 @@ fn node_or_value(ruby: &Ruby, doc_value: Value, tape: &Tape, i: usize) -> Result
 /// The index one step - a key (String or Symbol) of an object, an index
 /// (Integer, negative from the end) of an array - reaches from `at`, or
 /// `None` where it reaches nothing.
-pub(crate) fn step(tape: &Tape, at: usize, key: Value) -> Result<Option<usize>, Error> {
-    match tape.entries.get(at) {
+/// A key as UTF-8 text: a String or Symbol's name in another encoding
+/// transcoded, `None` for one with no UTF-8 form - which no key of a
+/// document can be, since a tape holds UTF-8 text alone.
+pub(crate) fn key_text(
+    ruby: &Ruby,
+    key: Value,
+) -> Result<Option<nupur::utf8_copy::Utf8Copy>, Error> {
+    use nupur::string::ReadError;
+    match nupur::string::read_utf8(ruby, nupur::args::name_arg(key)?, |_| None::<()>) {
+        Ok(text) => Ok(Some(text)),
+        Err(ReadError::NotUtf8 | ReadError::NoUtf8Form) => Ok(None),
+        Err(ReadError::Oom) => Err(no_memory()),
+        Err(ReadError::Raised(e)) => Err(e),
+        Err(ReadError::TooLong | ReadError::Refused(())) => Err(nupur::rb::error::internal_error(
+            "a key refused by a check it was not given",
+        )),
+    }
+}
+
+pub(crate) fn step(
+    ruby: &Ruby,
+    tape: &Tape,
+    at: usize,
+    key: Value,
+) -> Result<Option<usize>, Error> {
+    match tape.entries().get(at) {
         Some(Entry::Object { len, .. }) => {
-            let key = nupur::string::read_bytes(nupur::args::name_arg(key)?)?;
+            let Some(key) = key_text(ruby, key)? else {
+                return Ok(None);
+            };
+            let key = key.as_bytes();
             let mut i = at + 1;
             for _ in 0..*len {
-                if let Some(e @ (Entry::Str { .. } | Entry::Esc { .. })) = tape.entries.get(i) {
-                    if tape.text(e) == key.as_slice() {
+                if let Some(e @ (Entry::Str { .. } | Entry::Esc { .. })) = tape.entries().get(i) {
+                    if tape.text(e) == key {
                         return Ok(Some(i + 1));
                     }
                 }
@@ -189,7 +216,7 @@ pub(crate) fn step(tape: &Tape, at: usize, key: Value) -> Result<Option<usize>, 
 pub fn aref(ruby: &Ruby, this: Value, key: Value) -> Result<Value, Error> {
     let (doc, doc_value, at) = resolve(this)?;
     let tape = &doc.data().tape;
-    match step(tape, at, key)? {
+    match step(ruby, tape, at, key)? {
         Some(i) => node_or_value(ruby, doc_value, tape, i),
         None => Ok(ruby.qnil()),
     }
@@ -200,7 +227,7 @@ pub fn dig(ruby: &Ruby, this: Value, args: &[Value]) -> Result<Value, Error> {
     let (doc, doc_value, mut at) = resolve(this)?;
     let tape = &doc.data().tape;
     for &k in args {
-        match step(tape, at, k)? {
+        match step(ruby, tape, at, k)? {
             Some(i) => at = i,
             None => return Ok(ruby.qnil()),
         }
@@ -217,7 +244,7 @@ pub fn to_ruby(ruby: &Ruby, this: Value) -> Result<Value, Error> {
 /// `#size`: an array's elements or an object's pairs.
 pub fn size(_: &Ruby, this: Value) -> Result<usize, Error> {
     let (doc, _, at) = resolve(this)?;
-    Ok(match doc.data().tape.entries.get(at) {
+    Ok(match doc.data().tape.entries().get(at) {
         Some(Entry::Array { len, .. } | Entry::Object { len, .. }) => *len as usize,
         _ => 0,
     })
@@ -227,7 +254,7 @@ pub fn size(_: &Ruby, this: Value) -> Result<usize, Error> {
 pub fn is_array(_: &Ruby, this: Value) -> Result<bool, Error> {
     let (doc, _, at) = resolve(this)?;
     Ok(matches!(
-        doc.data().tape.entries.get(at),
+        doc.data().tape.entries().get(at),
         Some(Entry::Array { .. })
     ))
 }
@@ -235,7 +262,7 @@ pub fn is_array(_: &Ruby, this: Value) -> Result<bool, Error> {
 pub fn is_object(_: &Ruby, this: Value) -> Result<bool, Error> {
     let (doc, _, at) = resolve(this)?;
     Ok(matches!(
-        doc.data().tape.entries.get(at),
+        doc.data().tape.entries().get(at),
         Some(Entry::Object { .. })
     ))
 }
@@ -244,14 +271,16 @@ pub fn is_object(_: &Ruby, this: Value) -> Result<bool, Error> {
 pub fn keys(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (doc, _, at) = resolve(this)?;
     let tape = &doc.data().tape;
-    let Some(&Entry::Object { len, .. }) = tape.entries.get(at) else {
+    let Some(&Entry::Object { len, .. }) = tape.entries().get(at) else {
         return Ok(nupur::build::ary(ruby, 0)?.as_value());
     };
     let mut b = Build::new(ruby, tape);
     let out = nupur::build::ary(ruby, len as usize)?;
     let mut i = at + 1;
     for _ in 0..len {
-        let Some(&k) = tape.entries.get(i) else { break };
+        let Some(&k) = tape.entries().get(i) else {
+            break;
+        };
         nupur::build::push(out, b.key(k)?)?;
         i = skip(tape, i + 1);
     }
@@ -263,7 +292,7 @@ pub fn keys(ruby: &Ruby, this: Value) -> Result<Value, Error> {
 pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (doc, doc_value, at) = resolve(this)?;
     let tape = &doc.data().tape;
-    let (len, object) = match tape.entries.get(at) {
+    let (len, object) = match tape.entries().get(at) {
         Some(Entry::Array { len, .. }) => (*len, false),
         Some(Entry::Object { len, .. }) => (*len, true),
         _ => return Ok(this),
@@ -272,7 +301,9 @@ pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let mut i = at + 1;
     for _ in 0..len {
         let item = if object {
-            let Some(&k) = tape.entries.get(i) else { break };
+            let Some(&k) = tape.entries().get(i) else {
+                break;
+            };
             let key = keys.key(k)?;
             let v = node_or_value(ruby, doc_value, tape, i + 1)?;
             i = skip(tape, i + 1);
@@ -302,12 +333,12 @@ pub fn raw_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (doc, _, at) = resolve(this)?;
     let tape: &Tape = &doc.data().tape;
     let given = if at == 0 {
-        tape.root
+        tape.root()
     } else {
-        let sp = tape.entries.get(at).and_then(|e| tape.span(e));
+        let sp = tape.entries().get(at).and_then(|e| tape.span(e));
         let sp =
             sp.ok_or_else(|| nupur::rb::error::internal_error("a Node that is not a container"))?;
-        sp.given.then_some((sp.start, sp.stop))
+        sp.given().then_some((sp.start(), sp.stop()))
     };
     let (start, stop) = given.ok_or_else(|| {
         crate::errors::json_error("raw_json: an edit changed this place, so no source text is it")
@@ -322,12 +353,14 @@ pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let tape: &Tape = &doc.data().tape;
     /* A canonical place is its own source text, copied once. */
     if let Some(sp) = tape
-        .entries
+        .entries()
         .get(at)
         .and_then(|e| tape.span(e))
-        .filter(|sp| sp.canonical)
+        .filter(|sp| sp.canonical())
     {
-        return Ok(nupur::string::utf8_str(ruby, tape.source_text(sp.start, sp.stop))?.as_value());
+        return Ok(
+            nupur::string::utf8_str(ruby, tape.source_text(sp.start(), sp.stop()))?.as_value(),
+        );
     }
     let size = skip(tape, at) - at;
     let parts = if size < PARALLEL_ENTRIES {
@@ -371,7 +404,7 @@ const MAX_THREADS: usize = 8;
 fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, ()> {
     let one = |at| -> Result<Vec<Vec<u8>>, ()> {
         let mut out = Vec::new();
-        out.try_reserve(tape.source.len().min(1 << 20))
+        out.try_reserve(tape.source().len().min(1 << 20))
             .map_err(|_| ())?;
         write_json(tape, at, &mut out)?;
         Ok(vec![out])
@@ -457,8 +490,9 @@ fn heavy(tape: &Tape, at: usize, threads: usize) -> Option<usize> {
      * tape's 10,000. */
     for _ in 0..MAX_SPLIT_DEPTH {
         /* A canonical container is copied whole, faster than threads. */
-        match tape.entries.get(c) {
-            Some(e @ (Entry::Array { .. } | Entry::Object { .. })) if !tape.span(e)?.canonical => {}
+        match tape.entries().get(c) {
+            Some(e @ (Entry::Array { .. } | Entry::Object { .. }))
+                if !tape.span(e)?.canonical() => {}
             _ => return None,
         }
         let (children, object) = children_of(tape, c).ok()?;
@@ -468,7 +502,7 @@ fn heavy(tape: &Tape, at: usize, threads: usize) -> Option<usize> {
             .map(|&(start, end)| (end - start, if object { start + 1 } else { start }))
             .max();
         match heaviest {
-            Some((size, value)) if size * 2 > total => match tape.entries.get(value) {
+            Some((size, value)) if size * 2 > total => match tape.entries().get(value) {
                 Some(Entry::Array { .. } | Entry::Object { .. }) => c = value,
                 _ => return None,
             },
@@ -485,7 +519,7 @@ const MAX_SPLIT_DEPTH: usize = 16;
 /// A container's children as tape ranges: an array's elements, or an
 /// object's pairs (key and value together); and whether it is an object.
 fn children_of(tape: &Tape, c: usize) -> Result<(Vec<(usize, usize)>, bool), ()> {
-    let (len, object) = match tape.entries.get(c) {
+    let (len, object) = match tape.entries().get(c) {
         Some(Entry::Array { len, .. }) => (*len as usize, false),
         Some(Entry::Object { len, .. }) => (*len as usize, true),
         _ => return Ok((Vec::new(), false)),
@@ -523,7 +557,7 @@ fn write_holed(
     suffix: &mut Vec<u8>,
     hole: &mut Hole,
 ) -> Result<usize, ()> {
-    let Some(&e) = tape.entries.get(i) else {
+    let Some(&e) = tape.entries().get(i) else {
         return Err(());
     };
     let (len, end, open, close, object) = match e {
@@ -622,18 +656,18 @@ fn write_json(tape: &Tape, i: usize, out: &mut Vec<u8>) -> Result<usize, ()> {
             }
             top.written += 1;
         }
-        let Some(&e) = tape.entries.get(k) else {
+        let Some(&e) = tape.entries().get(k) else {
             return Err(());
         };
         k += 1;
         match e {
             /* Canonical text is what this walk would write: copied whole. */
             Entry::Array { end, .. } | Entry::Object { end, .. }
-                if tape.span(&e).is_some_and(|sp| sp.canonical) =>
+                if tape.span(&e).is_some_and(|sp| sp.canonical()) =>
             {
                 let text = tape
                     .span(&e)
-                    .map_or(&[][..], |sp| tape.source_text(sp.start, sp.stop));
+                    .map_or(&[][..], |sp| tape.source_text(sp.start(), sp.stop()));
                 out.try_reserve(text.len()).map_err(|_| ())?;
                 out.extend_from_slice(text);
                 k = end as usize;
@@ -706,7 +740,7 @@ fn write_scalar(tape: &Tape, e: &Entry, out: &mut Vec<u8>) -> Result<(), ()> {
 
 /// The index past the value at `i`.
 pub(crate) fn skip(tape: &Tape, i: usize) -> usize {
-    match tape.entries.get(i) {
+    match tape.entries().get(i) {
         Some(Entry::Array { end, .. } | Entry::Object { end, .. }) => *end as usize,
         _ => i + 1,
     }
@@ -760,7 +794,7 @@ impl<'a> Build<'a> {
     /// The value at `i`, and the index past it.
     fn value(&mut self, i: usize) -> Result<(Value, usize), Error> {
         let ruby = self.ruby;
-        let Some(&e) = self.tape.entries.get(i) else {
+        let Some(&e) = self.tape.entries().get(i) else {
             return Err(nupur::rb::error::internal_error(
                 "a tape index past its end",
             ));
@@ -825,7 +859,7 @@ impl<'a> Build<'a> {
         let h = nupur::build::hash(self.ruby)?;
         let base = self.top;
         for _ in 0..len {
-            let Some(&ke @ (Entry::Str { .. } | Entry::Esc { .. })) = self.tape.entries.get(i)
+            let Some(&ke @ (Entry::Str { .. } | Entry::Esc { .. })) = self.tape.entries().get(i)
             else {
                 return Err(nupur::rb::error::internal_error(
                     "an object key that is not a string",
@@ -891,14 +925,15 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
         RArray::from_value(path).ok_or_else(|| nupur::rb::error::type_error("a path Array"))?;
     let mut at = 0usize;
     for step in path.each() {
-        match tape.entries.get(at) {
+        match tape.entries().get(at) {
             Some(Entry::Object { len, .. }) => {
                 let key = nupur::string::read_bytes(nupur::args::string_arg(step)?)?;
                 let mut i = at + 1;
                 let mut found = None;
                 for _ in 0..*len {
-                    if let Some(e @ (Entry::Str { .. } | Entry::Esc { .. })) = tape.entries.get(i) {
-                        if tape.text(e) == key.as_slice() {
+                    if let Some(e @ (Entry::Str { .. } | Entry::Esc { .. })) = tape.entries().get(i)
+                    {
+                        if tape.text(e) == key {
                             found = Some(i + 1);
                             break;
                         }
@@ -914,7 +949,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
             }
         }
     }
-    let Some(&Entry::Array { len, .. }) = tape.entries.get(at) else {
+    let Some(&Entry::Array { len, .. }) = tape.entries().get(at) else {
         return Err(nupur::rb::error::arg_error(
             "the path does not reach an Array",
         ));
@@ -924,7 +959,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
     let mut i = at + 1;
     let mut vals = [ruby.qnil(); 64];
     for _ in 0..len {
-        let Some(&Entry::Object { len: olen, end, .. }) = tape.entries.get(i) else {
+        let Some(&Entry::Object { len: olen, end, .. }) = tape.entries().get(i) else {
             return Err(nupur::rb::error::arg_error("an element is not an object"));
         };
         for v in vals.iter_mut() {
@@ -932,7 +967,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
         }
         let mut k = i + 1;
         for _ in 0..olen {
-            let Some(ke @ (Entry::Str { .. } | Entry::Esc { .. })) = tape.entries.get(k) else {
+            let Some(ke @ (Entry::Str { .. } | Entry::Esc { .. })) = tape.entries().get(k) else {
                 break;
             };
             let name = tape.text(ke);

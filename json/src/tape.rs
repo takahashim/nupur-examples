@@ -57,16 +57,37 @@ const _: () = assert!(core::mem::size_of::<Entry>() == 16);
 /// whether that text is canonical - exactly the bytes the tape's writer
 /// would write for it, so a writer may copy it.
 #[derive(Clone, Copy, Debug)]
+///
+/// Its fields are this module's to write - by the parser, the generator's
+/// recorder and the splice beside them - since `to_json` copies the source
+/// text of whatever span says it is canonical.
 pub struct Span {
-    pub start: u32,
-    pub stop: u32,
-    pub given: bool,
-    pub canonical: bool,
+    start: u32,
+    stop: u32,
+    given: bool,
+    canonical: bool,
 }
 
 impl Span {
+    /// Where the text starts in the source.
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+    /// Where the text ends in the source.
+    pub fn stop(&self) -> u32 {
+        self.stop
+    }
+    /// Whether the source holds this container's text at all.
+    pub fn given(&self) -> bool {
+        self.given
+    }
+    /// Whether that text is the bytes the tape's writer would write.
+    pub fn canonical(&self) -> bool {
+        self.canonical
+    }
+
     /// A container's span after an edit: no text of the source is it.
-    pub const EDITED: Span = Span {
+    const EDITED: Span = Span {
         start: 0,
         stop: 0,
         given: false,
@@ -74,22 +95,44 @@ impl Span {
     };
 }
 
+///
+/// Made only here - by [`parse`], by [`Record::finish`] and by
+/// [`Tape::spliced`] - so the invariants a reader relies on (a container's
+/// `end` past its last descendant, its `len` its children, its span's
+/// flags) are written in this module alone; outside it a tape is read.
 pub struct Tape {
-    pub entries: Vec<Entry>,
+    entries: Vec<Entry>,
     /// The text parsed, owned - and shared by the documents edits make
     /// from this one: a string with no escape points into it.
-    pub source: std::sync::Arc<Vec<u8>>,
+    source: std::sync::Arc<Vec<u8>>,
     /// The decoded bytes of the strings that held an escape, and the digits
     /// of every Bignum.
-    pub strings: Vec<u8>,
+    strings: Vec<u8>,
     /// Every container's [`Span`], in the order they open.
-    pub spans: Vec<Span>,
+    spans: Vec<Span>,
     /// The top-level value's text, with no whitespace around it; `None`
     /// once an edit has changed it.
-    pub root: Option<(u32, u32)>,
+    root: Option<(u32, u32)>,
 }
 
 impl Tape {
+    /// The entries, in document order.
+    #[inline]
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The source text.
+    #[inline]
+    pub fn source(&self) -> &[u8] {
+        &self.source
+    }
+
+    /// The top-level value's text in the source, unless an edit changed it.
+    pub fn root(&self) -> Option<(u32, u32)> {
+        self.root
+    }
+
     /// The bytes a string (or a Bignum's digits) entry stands for.
     #[inline]
     pub fn text(&self, e: &Entry) -> &[u8] {
@@ -297,6 +340,150 @@ impl Record {
             strings: self.strings,
             spans: self.spans,
             root: Some((0, len)),
+        })
+    }
+}
+
+/// An edit for [`Tape::spliced`]: the entries `cut` go, and `key` (an
+/// object's new key) and `insert`'s entries come in their place; `parent`,
+/// the last of `ancestors` (the containers from the root down to it),
+/// gains or loses `grow` children. A key is a `&str`: only UTF-8 text
+/// enters a tape.
+pub struct Splice<'a> {
+    pub ancestors: &'a [usize],
+    pub parent: usize,
+    pub cut: core::ops::Range<usize>,
+    pub grow: i64,
+    pub key: Option<&'a str>,
+    pub insert: Option<&'a Tape>,
+}
+
+fn out_of_memory<E>(_: E) -> ParseError {
+    ParseError("out of memory")
+}
+
+impl Tape {
+    /// This tape with `edit` made: one copy of the entries, the source
+    /// shared. The containers around the place keep no span; what came in
+    /// has none; what was not touched keeps its own.
+    pub fn spliced(&self, edit: Splice<'_>) -> Result<Tape, ParseError> {
+        let Splice {
+            ancestors,
+            parent,
+            cut,
+            grow,
+            key,
+            insert,
+        } = edit;
+        let (a, b) = (cut.start, cut.end);
+        if a > b || b > self.entries.len() {
+            return Err(ParseError("an edit past the tape"));
+        }
+        let ins = insert.map_or(&[][..], |t| t.entries.as_slice());
+        let added = ins.len() + usize::from(key.is_some());
+        let count = self.entries.len() - (b - a) + added;
+        pos32(count)?;
+        let delta = i64::try_from(added).map_err(|_| ParseError("an edit past the tape"))?
+            - i64::try_from(b - a).map_err(|_| ParseError("an edit past the tape"))?;
+        /* Within u32: the new count is, and every end is at most it. */
+        let shift = |end: u32| -> Result<u32, ParseError> {
+            u32::try_from(i64::from(end) + delta).map_err(|_| ParseError("an edit past the tape"))
+        };
+
+        let mut strings = Vec::new();
+        strings
+            .try_reserve(
+                self.strings.len()
+                    + insert.map_or(0, |t| t.strings.len() + t.source.len())
+                    + key.map_or(0, str::len),
+            )
+            .map_err(out_of_memory)?;
+        strings.extend_from_slice(&self.strings);
+        let mut spans = Vec::new();
+        spans
+            .try_reserve(self.spans.len() + insert.map_or(0, |t| t.spans.len()))
+            .map_err(out_of_memory)?;
+        spans.extend_from_slice(&self.spans);
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count).map_err(out_of_memory)?;
+
+        /* Before the place: the containers around it end later, and the
+         * parent holds one more or one fewer; none of their text is theirs. */
+        entries.extend_from_slice(self.entries.get(..a).unwrap_or_default());
+        for &c in ancestors {
+            let span = match entries.get_mut(c) {
+                Some(Entry::Array { len, end, span } | Entry::Object { len, end, span }) => {
+                    *end = shift(*end)?;
+                    if c == parent {
+                        *len = u32::try_from(i64::from(*len) + grow)
+                            .map_err(|_| ParseError("an edit past the tape"))?;
+                    }
+                    *span
+                }
+                _ => return Err(ParseError("an edit's ancestor is not a container")),
+            };
+            if let Some(sp) = spans.get_mut(span as usize) {
+                *sp = Span::EDITED;
+            }
+        }
+
+        /* The new key and value, their strings moved into this tape's. */
+        let text = |bytes: &[u8], strings: &mut Vec<u8>| -> Result<(u32, u32), ParseError> {
+            let off = pos32(strings.len())?;
+            strings.extend_from_slice(bytes);
+            Ok((off, pos32(bytes.len())?))
+        };
+        if let Some(k) = key {
+            let (off, len) = text(k.as_bytes(), &mut strings)?;
+            entries.push(Entry::Esc { off, len });
+        }
+        if let Some(t) = insert {
+            let at = pos32(entries.len())?;
+            let first_span = pos32(spans.len())?;
+            spans.extend(t.spans.iter().map(|_| Span::EDITED));
+            let past = || ParseError("an edit past the tape");
+            for e in &t.entries {
+                entries.push(match *e {
+                    Entry::Str { .. } | Entry::Esc { .. } => {
+                        let (off, len) = text(t.text(e), &mut strings)?;
+                        Entry::Esc { off, len }
+                    }
+                    Entry::Big { .. } => {
+                        let (off, len) = text(t.text(e), &mut strings)?;
+                        Entry::Big { off, len }
+                    }
+                    Entry::Array { len, end, span } => Entry::Array {
+                        len,
+                        end: end.checked_add(at).ok_or_else(past)?,
+                        span: span.checked_add(first_span).ok_or_else(past)?,
+                    },
+                    Entry::Object { len, end, span } => Entry::Object {
+                        len,
+                        end: end.checked_add(at).ok_or_else(past)?,
+                        span: span.checked_add(first_span).ok_or_else(past)?,
+                    },
+                    other => other,
+                });
+            }
+        }
+
+        /* After the place: every container ends `delta` entries along. */
+        let from = entries.len();
+        entries.extend_from_slice(self.entries.get(b..).unwrap_or_default());
+        if delta != 0 {
+            for e in entries.get_mut(from..).unwrap_or_default() {
+                if let Entry::Array { end, .. } | Entry::Object { end, .. } = e {
+                    *end = shift(*end)?;
+                }
+            }
+        }
+
+        Ok(Tape {
+            entries,
+            source: std::sync::Arc::clone(&self.source),
+            strings,
+            spans,
+            root: None,
         })
     }
 }

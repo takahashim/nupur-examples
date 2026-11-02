@@ -45,6 +45,27 @@ RSpec.describe "editing a NupurJSON document" do
     expect(NupurJSON::PathError.ancestors).to include(NupurJSON::JSONError)
   end
 
+  it "reads a key as UTF-8 text, in whatever encoding it comes" do
+    utf16 = "a".encode("UTF-16LE")
+    expect(doc[utf16]).to be_a(NupurJSON::Node)
+    expect(doc.dig(utf16, 1, "b".encode("UTF-16BE"))).to eq("x")
+    expect(doc.set([utf16, 0], 9).to_ruby["a"]).to eq([9, { "b" => "x" }, 3])
+    added = doc.set(["é".encode("ISO-8859-1")], 1)
+    expect(added.keys.last).to eq("é")
+    expect(added.keys.last.encoding).to eq(Encoding::UTF_8)
+    expect(added.to_json).to end_with(',"é":1}')
+    expect(doc.delete(utf16).to_ruby.keys).to eq(%w[c e])
+  end
+
+  it "refuses a key with no UTF-8 form, and finds nothing under one" do
+    expect(doc["\xFF".b]).to be_nil
+    expect(doc.dig("\xFF".b, 0)).to be_nil
+    expect { doc.set(["\xFF".b], 1) }.to raise_error(ArgumentError, /UTF-8/)
+    expect { doc.set(["\xFF".dup.force_encoding("UTF-8")], 1) }.to raise_error(ArgumentError, /UTF-8/)
+    expect { doc.delete(["\xFF".b]) }.to raise_error(NupurJSON::PathError)
+    expect(doc.to_json.valid_encoding?).to be(true)
+  end
+
   it "writes the value as generate does, refusing what generate refuses" do
     expect { doc.set("a", Float::NAN) }.to raise_error(NupurJSON::GeneratorError)
     expect(doc.set("a", [1.0, "q\"\n", 2**70, :sym]).to_ruby["a"]).to eq([1.0, "q\"\n", 2**70, "sym"])
