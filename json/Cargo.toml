@@ -1,0 +1,30 @@
+# A JSON extension written on Nupur alone, outside Makiri: the second
+# trial of the layer as something independent, after nupur-argon2. A workspace of its own, as
+# Nupur's own test extension (`nupur/test/ext`) is.
+[package]
+name = "nupur_json"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+description = "JSON for Ruby, written on Nupur, held to the json gem"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# The binding layer, from a Makiri checkout beside this repository. A git
+# dependency with a `rev` replaces this once the trial settles.
+nupur = { path = "../makiri/ext/makiri/rust/nupur" }
+
+[workspace]
+
+# As Nupur's test extension: a panic reaches Ruby as an exception, never
+# an abort. Overflow checks stay on in release, as Makiri keeps them.
+[profile.release]
+panic = "unwind"
+overflow-checks = true
+
+[profile.dev]
+panic = "unwind"

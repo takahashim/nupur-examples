@@ -1,0 +1,68 @@
+# nupur-json
+
+JSON for Ruby, written on [Nupur](https://github.com/takahashim/makiri/tree/main/ext/makiri/rust/nupur),
+the Ruby binding layer under Makiri's extension. It is the second trial of
+Nupur outside Makiri, after nupur-argon2. What it found missing in the layer
+is listed in `gaps.md`.
+
+The json gem (3.1.0) is the reference. The specs run every case through
+both and compare the answers: the same String, or an exception of the
+corresponding class. That covers random documents in every layout and
+escaping mode, 20,000 random Floats, and json's own output parsed back.
+
+```ruby
+require "nupur_json"
+
+NupurJSON.generate({ "a" => [1, 2.5, nil] })        # => "{\"a\":[1,2.5,null]}"
+NupurJSON.pretty_generate({ a: 1 }, strict: true)
+NupurJSON.parse('{"a":[1,2.5,null]}', symbolize_names: true)
+```
+
+## What matches the json gem
+
+- **generate:** the native kinds (nil, true, false, Integer including
+  Bignum, Float, String, Array, Hash, and Symbol in strict mode). A Hash,
+  Array or String is written natively only when its class is exactly the
+  builtin one, as json compares `RBASIC_CLASS`. Floats are written with a
+  port of json's Grisu2, so they match byte for byte. The options are
+  `indent`, `space`, `space_before`, `object_nl`, `array_nl`, `max_nesting`,
+  `depth`, `allow_nan`, `ascii_only`, `script_safe`, `strict` and
+  `allow_duplicate_key`. String encodings are read as json reads them.
+- **parse:** the grammar, numbers and Bignums, escapes and surrogate pairs,
+  the nesting count, duplicate keys, interned frozen keys. The options are
+  `max_nesting`, `allow_nan`, `allow_trailing_comma`, `allow_comments`,
+  `allow_control_characters`, `allow_invalid_escape`,
+  `allow_duplicate_key`, `symbolize_names` and `freeze`.
+- The exception classes are `NupurJSON::JSONError` (a `StandardError`),
+  `GeneratorError`, `ParserError` and `NestingError` (a `ParserError`).
+  Classes match json's; messages are close, not identical.
+
+## Where it departs, on purpose
+
+- **Text that is not UTF-8 is refused by parse.** json passes such bytes
+  through and returns a String that is invalid in its own encoding.
+- **`max_nesting: 0` is still bounded.** json treats 0 as no limit, so a
+  cycle overflows the stack. Here the native stack is checked at every
+  level, and running out is a `NestingError`.
+- **A String-subclass key is read as its bytes in strict mode.** json calls
+  its `to_s`, but strict mode here runs no Ruby code of the caller's.
+- **Options that run the caller's Ruby are refused** with an
+  `ArgumentError`. For generate these are `as_json`, `sort_keys` and
+  `rfc8785`. For parse they are `on_load`, `decimal_class`,
+  `object_class`, `array_class` and `create_additions`. An unknown option
+  is an `ArgumentError` too, as in json.
+- **No conversion.** Options must be a Hash, and a `JSON::State` is not
+  accepted. A layout option must be a String and a count an Integer.
+  `generate(obj, io)` is not supported.
+
+## Building
+
+Nupur is taken by path from a Makiri checkout beside this repository.
+
+```bash
+bundle install
+bundle exec rake compile
+bundle exec rake spec       # against json 3.1.0
+bundle exec rake symbols    # only Init_nupur_json and ruby_abi_version exported
+MAKIRI_LINTS_EXTENSION=nupur_json cargo dylint --path ../makiri/ext/makiri/rust/lints/makiri_lints --no-deps
+```
