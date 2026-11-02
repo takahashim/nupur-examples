@@ -85,49 +85,37 @@ MAKIRI_LINTS_EXTENSION=nupur_json cargo dylint --path ../makiri/ext/makiri/rust/
 
 ## Performance
 
-Measured 2026-11-02 on an Apple M2 with Ruby 3.4.9, json 3.1.0 and Oj 3.17.7
-(`bench/bench.rb`, over json's own corpora). Higher is better. NupurJSON
-answers byte for byte as json does on every corpus. Oj differs from json
-on canada.json (Float digits), so that row is not like for like.
+NupurJSON's speed as a share of json 3.1.0's (1.0 is as fast; higher is
+faster), measured 2026-11-02 on an Apple M2 with Ruby 3.4.9: the median of
+seven interleaved rounds, so a busy machine moves both sides alike. The
+corpora are json's own, plus a synthetic document of long text values.
+The answers are json's, byte for byte, on every one.
 
-| corpus | operation | json (i/s) | oj (i/s) | nupur (i/s) | nupur / json |
-| --- | --- | ---: | ---: | ---: | ---: |
-| activitypub | parse | 11212.4 | 9595.6 | 5619.9 | 0.5x |
-| activitypub | generate | 32591.9 | 26451.7 | 15271.3 | 0.47x |
-| activitypub | generate strict | 33134.7 | - | 15055.8 | 0.45x |
-| activitypub | pretty | 17646.0 | - | 11635.4 | 0.66x |
-| canada | parse | 287.7 | 22.4 | 95.0 | 0.33x |
-| canada | generate | 164.2 | 13.9 | 126.0 | 0.77x |
-| canada | generate strict | 170.9 | - | 128.6 | 0.75x |
-| canada | pretty | 91.4 | - | 81.4 | 0.89x |
-| citm_catalog | parse | 553.7 | 326.0 | 234.8 | 0.42x |
-| citm_catalog | generate | 1605.0 | 1098.6 | 578.2 | 0.36x |
-| citm_catalog | generate strict | 1622.1 | - | 578.9 | 0.36x |
-| citm_catalog | pretty | 640.7 | - | 395.9 | 0.62x |
-| ohai | parse | 11895.9 | 10277.8 | 5955.1 | 0.5x |
-| ohai | generate | 40998.7 | 33606.3 | 18155.3 | 0.44x |
-| ohai | generate strict | 39417.1 | - | 18031.8 | 0.46x |
-| ohai | pretty | 22638.2 | - | 13447.5 | 0.59x |
-| twitter | parse | 1155.6 | 758.6 | 459.4 | 0.4x |
-| twitter | generate | 3382.8 | 2594.5 | 1318.5 | 0.39x |
-| twitter | generate strict | 3395.9 | - | 1330.3 | 0.39x |
-| twitter | pretty | 1697.2 | - | 958.3 | 0.56x |
+| corpus | parse | generate | pretty |
+| --- | ---: | ---: | ---: |
+| twitter | 0.64 | 0.55 | 0.71 |
+| citm_catalog | 0.69 | 0.47 | 0.70 |
+| canada | 0.71 | 0.79 | 1.04 |
+| ohai | 0.68 | 0.57 | 0.73 |
+| activitypub | 0.83 | 0.63 | 0.78 |
+| longtext | 0.82 | 0.76 | 0.83 |
 
-NupurJSON is about 2 to 3 times slower than json (0.33x to 0.89x). The
-first version was 0.12x to 0.47x. The changes that closed most of the gap:
+What got it here, beyond the first round (escaping in runs, batched
+building, flonums):
 
-- **Escaping skips plain runs eight bytes at a time**, and a String is
-  copied straight into the output, moved aside only when it needs escaping.
-- **UTF-8 is checked only where a String is not all ASCII.** It is still
-  checked there: Nupur never trusts a String's cached coderange.
-- **A Hash is walked in place**, as json walks it, outside strict mode too.
-- **Parse builds Arrays and Hashes sixteen at a time** (Nupur's
-  `build::ary_from`, `ary_cat`, `hash_insert_pairs`): one protected call per
-  batch instead of one per element. A duplicate key is told by the Hash not
-  growing, so each key is hashed once.
-- **A flonum is made from its bits** (Nupur's `build::float`), with no call.
+- **Ruby's coderange is trusted** for a String's UTF-8, scanned by Ruby once
+  where it is not known yet, as json does. A wrong coderange can only put
+  the String's own bytes in the output, never cause a memory error.
+- **Strings are read in place.** Generate escapes straight from a String's
+  bytes, lent to a closure that cannot touch Ruby (Nupur's `with_bytes`);
+  parse reads the source while Ruby keeps it locked (`with_locked_bytes`).
+- **Parse keeps a key cache** in front of Ruby's interning, as json does,
+  and gathers values on one stack for the batched builds.
+- **Floats are decoded with json's own Eisel-Lemire**, ported, from a
+  mantissa and exponent built during the scan: no text is made again.
+- **Byte scans are SIMD** (Nupur's `bytes::find`): it pays on long strings.
+- **The output buffer is kept per thread** between calls, up to 16 MiB.
 
-What remains, by sampling: in parse, a protected call for every String and
-key, the copy and UTF-8 check of the source, and Ruby's interning of each
-key (json keeps a cache of its own in front of that). In generate on
-canada.json, the ported Grisu2 itself.
+What remains is mostly per-call cost json does not pay: a protected call
+(`rb_protect`) around every String Ruby makes, and the layer's per-value
+dispatch and Hash walk.
