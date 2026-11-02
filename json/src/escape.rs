@@ -60,14 +60,35 @@ fn chunk_needs(x: u64, mode: Mode) -> bool {
     mode.script_safe && (has_byte(x, b'/') || has_byte(x, 0xe2))
 }
 
-/// Whether one byte may need escaping under `mode`, as [`chunk_needs`].
+/// Which bytes may need escaping, one table per mode: a control, `"` and
+/// `\\` always; `/` and U+2028's lead byte (0xE2) under `script_safe`;
+/// every byte past ASCII under `ascii_only`. Built at compile time, read
+/// with one load a byte, as the json gem's own tables are.
+const fn table(script_safe: bool, ascii_only: bool) -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        let c = b as u8;
+        t[b] = c < 0x20
+            || c == b'"'
+            || c == b'\\'
+            || (ascii_only && c >= 0x80)
+            || (script_safe && (c == b'/' || c == 0xe2));
+        b += 1;
+    }
+    t
+}
+
+static TABLES: [[bool; 256]; 4] = [
+    table(false, false),
+    table(true, false),
+    table(false, true),
+    table(true, true),
+];
+
 #[inline(always)]
-fn byte_needs(b: u8, mode: Mode) -> bool {
-    b < 0x20
-        || b == b'"'
-        || b == b'\\'
-        || (mode.ascii_only && b >= 0x80)
-        || (mode.script_safe && (b == b'/' || b == 0xe2))
+fn table_for(mode: Mode) -> &'static [bool; 256] {
+    &TABLES[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)]
 }
 
 /// The first index from `i` whose byte may need escaping, or `s.len()`.
@@ -81,8 +102,9 @@ fn skip_plain(s: &[u8], mut i: usize, mode: Mode) -> usize {
         }
         i += 8;
     }
+    let t = table_for(mode);
     while let Some(&b) = s.get(i) {
-        if byte_needs(b, mode) {
+        if t[usize::from(b)] {
             return i;
         }
         i += 1;
@@ -90,10 +112,91 @@ fn skip_plain(s: &[u8], mut i: usize, mode: Mode) -> usize {
     i
 }
 
-/// The first index of `s` whose byte may need escaping under `mode`, or
-/// `s.len()` when none does - the common case, a string written as it is.
-pub fn first_needing(s: &[u8], mode: Mode) -> usize {
-    skip_plain(s, 0, mode)
+/// `s` as a quoted JSON string, appended to `out`: its room reserved
+/// fallibly as it goes - the string's length up front, twelve more bytes
+/// for each escape - so a failed allocation is `Err`, never an abort, and
+/// no string reserves six times its length at once.
+pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
+    out.try_reserve(s.len().saturating_add(2)).map_err(|_| ())?;
+    out.push(b'"');
+    let mut run = 0;
+    let mut i = 0;
+    loop {
+        i = skip_plain(s, i, mode);
+        let Some(&b) = s.get(i) else { break };
+        out.extend_from_slice(&s[run..i]);
+        out.try_reserve(12).map_err(|_| ())?;
+        let next = escape_one(s, i, mode, out);
+        if next == i {
+            /* A lead byte that is not escaped (U+2028's under script_safe,
+             * when the character is another): copied with its run. */
+            run = i;
+            i += 1;
+            continue;
+        }
+        i = next;
+        run = i;
+        let _ = b;
+    }
+    out.extend_from_slice(&s[run..]);
+    out.try_reserve(1).map_err(|_| ())?;
+    out.push(b'"');
+    Ok(())
+}
+
+/// The escape of the character at `i` - a byte [`byte_needs`] flagged -
+/// appended to `out` (at most twelve bytes, reserved by the caller); the
+/// index past it, or `i` itself when it needs no escape after all.
+#[inline]
+fn escape_one(s: &[u8], i: usize, mode: Mode, out: &mut Vec<u8>) -> usize {
+    let b = s[i];
+    if b < 0x80 {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'/' => Some(b"\\/"),
+            0x08 => Some(b"\\b"),
+            0x0c => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            _ => None,
+        };
+        match esc {
+            Some(e) => out.extend_from_slice(e),
+            None => push_u(out, u32::from(b)),
+        }
+        return i + 1;
+    }
+    let len = match b {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    let end = (i + len).min(s.len());
+    if mode.ascii_only {
+        let mut cp = u32::from(b) & [0, 0, 0x1f, 0x0f, 0x07][len];
+        for &c in &s[i + 1..end] {
+            cp = (cp << 6) | (u32::from(c) & 0x3f);
+        }
+        if cp <= 0xffff {
+            push_u(out, cp);
+        } else {
+            let v = cp - 0x10000;
+            push_u(out, 0xd800 | (v >> 10));
+            push_u(out, 0xdc00 | (v & 0x3ff));
+        }
+        return end;
+    }
+    if s.get(i + 1) == Some(&0x80) {
+        if let Some(&c) = s.get(i + 2) {
+            if c == 0xa8 || c == 0xa9 {
+                out.extend_from_slice(if c == 0xa8 { b"\\u2028" } else { b"\\u2029" });
+                return end;
+            }
+        }
+    }
+    i
 }
 
 /// Append `s`, escaped, to `out`, whose room the caller reserved
@@ -169,7 +272,7 @@ pub fn write(s: &[u8], mode: Mode, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{write, Mode};
+    use super::{write, write_quoted, Mode};
 
     fn esc(s: &str, script_safe: bool, ascii_only: bool) -> String {
         let mut v = Vec::new();
@@ -182,6 +285,40 @@ mod tests {
             &mut v,
         );
         String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn write_quoted_matches_write_quoted_by_hand() {
+        let alphabet: Vec<&str> = vec![
+            "a", "Z", " ", "\"", "\\", "/", "\u{0}", "\u{1f}", "\u{7f}", "\n", "\t", "é", "日",
+            "😀", "\u{2028}", "\u{2029}", "\u{2027}", "\u{e2}", "abcdefgh", "        ",
+        ];
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..20_000 {
+            let mut s = String::new();
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let n = (x % 24) as usize;
+            for k in 0..n {
+                let pick = ((x >> (k % 50)) as usize + k * 7) % alphabet.len();
+                s.push_str(alphabet[pick]);
+            }
+            for (script_safe, ascii_only) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mode = Mode {
+                    script_safe,
+                    ascii_only,
+                };
+                let mut want = vec![b'"'];
+                write(s.as_bytes(), mode, &mut want);
+                want.push(b'"');
+                let mut got = Vec::new();
+                write_quoted(s.as_bytes(), mode, &mut got).unwrap();
+                assert_eq!(got, want, "{s:?} {script_safe} {ascii_only}");
+            }
+        }
     }
 
     #[test]

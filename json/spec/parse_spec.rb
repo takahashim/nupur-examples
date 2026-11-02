@@ -23,6 +23,26 @@ RSpec.describe "NupurJSON.parse" do
     end
   end
 
+  it "reads every shape of number to json's own answer, bit for bit" do
+    rng = Random.new(8)
+    digits = ->(n) { Array.new(n) { rng.rand(10) }.join }
+    texts = Array.new(30_000) do
+      int = rng.rand(4).zero? ? "0" : (rng.rand(1..9).to_s + digits.(rng.rand(0..22)))
+      frac = rng.rand(2).zero? ? "" : ".#{("0" * rng.rand(0..8)) + digits.(rng.rand(1..22))}"
+      exp = rng.rand(3).zero? ? "" : "#{%w[e E].sample(random: rng)}#{['', '+', '-'].sample(random: rng)}#{rng.rand(0..400)}"
+      "#{rng.rand(2).zero? ? '-' : ''}#{int}#{frac}#{exp}"
+    end
+    texts += %w[1e400 -1e400 1e-400 4.9e-324 2.4703282292062327e-324 2.4703282292062328e-324
+                1.7976931348623157e308 1.7976931348623159e308 9007199254740993 0.1e1 123456789012345678
+                1234567890123456789 12345678901234567890 99999999999999999999 1e99999999999999999999
+                1e-99999999999999999999]
+    texts.each do |t|
+      j = JSON.parse(t)
+      n = NupurJSON.parse(t)
+      expect([n.class, n.is_a?(Float) ? [n].pack("D") : n]).to eq([j.class, j.is_a?(Float) ? [j].pack("D") : j]), t
+    end
+  end
+
   it "refuses what json refuses in a number" do
     %w[01 -01 1. .5 - -a 1e 1e+ +1 NaN Infinity -Infinity].each { same(_1) }
   end
@@ -62,6 +82,20 @@ RSpec.describe "NupurJSON.parse" do
     [0, 1, 15, 16, 17, 31, 32, 33, 100].each do |n|
       same(JSON.generate(Array.new(n) { |i| [i, "s#{i}", i * 0.5] }))
       same(JSON.generate(Array.new(n) { |i| ["k#{i}", { "v" => i }] }.to_h))
+    end
+  end
+
+  it "fills containers past the value stack's room, deep and wide at once" do
+    # Each level holds 40 values before its child, so 2048 slots run out
+    # past the fiftieth level and the rest go in one call per value.
+    [10, 60, 99].each do |depth|
+      arr = (1..depth).reduce([:leaf]) { |inner, d| Array.new(40) { |i| i * d } + [inner] }
+      same(JSON.generate(arr))
+      hash = (1..depth).reduce({ "leaf" => 1 }) { |inner, d| Array.new(40) { |i| ["k#{i}", d] }.to_h.merge("child" => inner) }
+      same(JSON.generate(hash))
+      dup = (1..depth).reduce('{"leaf":1,"leaf":2}') { |inner, d| "{" + Array.new(40) { |i| "\"k#{i}\":#{d}" }.join(",") + ",\"child\":#{inner}}" }
+      same(dup)
+      same(dup, allow_duplicate_key: true)
     end
   end
 
@@ -124,6 +158,24 @@ RSpec.describe "NupurJSON.parse" do
     expect { NupurJSON.parse(nil) }.to raise_error(TypeError)
     expect { NupurJSON.parse("[1]", bogus: 1) }.to raise_error(ArgumentError, /unknown keyword: bogus/)
     expect { NupurJSON.parse("[1]", decimal_class: Float) }.to raise_error(ArgumentError, /decimal_class/)
+  end
+
+  it "leaves the source unlocked, after a parse and after an error alike" do
+    src = +'{"a":[1,2]}'
+    NupurJSON.parse(src)
+    expect { src << " " }.not_to raise_error
+    bad = +"[1,"
+    expect { NupurJSON.parse(bad) }.to raise_error(NupurJSON::ParserError)
+    expect { bad << "2]" }.not_to raise_error
+    expect(NupurJSON.parse(bad)).to eq([1, 2])
+  end
+
+  it "trusts Ruby's coderange for the source, and refuses one Ruby finds broken" do
+    good = +'["\u00e9", "é"]'
+    expect(NupurJSON.parse(good)).to eq(%w[é é])
+    expect(good.valid_encoding?).to be(true)
+    broken = +"[\"\xFF\"]"
+    expect { NupurJSON.parse(broken) }.to raise_error(NupurJSON::ParserError, /UTF-8/)
   end
 
   it "has json's exception hierarchy" do

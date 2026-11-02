@@ -10,7 +10,7 @@
 use nupur::encoding::Encoding;
 use nupur::rb::call::IdConst;
 use nupur::rb::{
-    prelude::*, Error, Float, Integer, RArray, RClass, RHash, RModule, RString, Ruby, Symbol, Value,
+    prelude::*, Error, Integer, Kind, RArray, RClass, RHash, RModule, RString, Ruby, Symbol, Value,
 };
 use nupur::string::ReadError;
 
@@ -64,9 +64,6 @@ pub struct Generator<'a> {
     ruby: &'a Ruby,
     opts: &'a Options,
     out: Vec<u8>,
-    /// A String's bytes, copied out to be checked and escaped; reused from
-    /// one String to the next.
-    scratch: Vec<u8>,
     depth: u64,
     stack_low: fn() -> bool,
 }
@@ -77,7 +74,6 @@ impl<'a> Generator<'a> {
             ruby,
             opts,
             out: Vec::new(),
-            scratch: Vec::new(),
             depth: opts.depth,
             stack_low: nupur::stack::stack_probe(ruby),
         }
@@ -119,7 +115,9 @@ impl<'a> Generator<'a> {
                 self.depth + 1
             )));
         }
-        if self.depth >= HARD_DEPTH || (self.stack_low)() {
+        /* The native stack is asked every eighth level, inside the margin
+         * Ruby's check keeps (16 KiB), as the parser asks it. */
+        if self.depth >= HARD_DEPTH || ((self.depth + 1).is_multiple_of(8) && (self.stack_low)()) {
             return Err(nesting_error(format_args!(
                 "nesting of {} is too deep for the native stack",
                 self.depth + 1
@@ -132,43 +130,23 @@ impl<'a> Generator<'a> {
     /// Write `v`.
     pub fn value(&mut self, v: Value) -> Result<(), Error> {
         let ruby = self.ruby;
-        if v.is_nil() {
-            return self.put(b"null");
+        /* One read of the value's type. A Hash, an Array or a String is
+         * written natively only when its class is the builtin one exactly
+         * (`RBASIC_CLASS`, as the json gem compares): a subclass's instance,
+         * or one with a singleton class, may define its own `to_json`. */
+        match v.kind() {
+            Kind::Nil => self.put(b"null"),
+            Kind::True => self.put(b"true"),
+            Kind::False => self.put(b"false"),
+            Kind::Fixnum(n) => self.fixnum(n),
+            Kind::Bignum(n) => self.bignum(n),
+            Kind::Float(f) => self.float(f.to_f64()),
+            Kind::String(s) if v.has_class(ruby.class_string()) => self.string(s),
+            Kind::Array(a) if v.has_class(ruby.class_array()) => self.array(a),
+            Kind::Hash(h) if v.has_class(ruby.class_hash()) => self.object(h),
+            Kind::Symbol(sym) if self.opts.strict => self.string(sym.name()?),
+            _ => self.general(v),
         }
-        if nupur::rb::value::same_value(v, ruby.qtrue()) {
-            return self.put(b"true");
-        }
-        if nupur::rb::value::same_value(v, ruby.qfalse()) {
-            return self.put(b"false");
-        }
-        if let Some(n) = Integer::from_value(v) {
-            return self.integer(n);
-        }
-        if let Some(f) = Float::from_value(v) {
-            return self.float(f.to_f64());
-        }
-        /* A Hash, an Array or a String is written natively only when its
-         * class is the builtin one exactly (`RBASIC_CLASS`, as the json gem
-         * compares): a subclass's instance, or one with a singleton class,
-         * may define its own `to_json`. */
-        if let Some(h) = RHash::from_value(v) {
-            if v.has_class(ruby.class_hash()) {
-                return self.object(h);
-            }
-        } else if let Some(a) = RArray::from_value(v) {
-            if v.has_class(ruby.class_array()) {
-                return self.array(a);
-            }
-        } else if let Some(s) = RString::from_value(v) {
-            if v.has_class(ruby.class_string()) {
-                return self.string(s);
-            }
-        } else if let Some(sym) = Symbol::from_value(v) {
-            if self.opts.strict {
-                return self.string(sym.name()?);
-            }
-        }
-        self.general(v)
     }
 
     /// A value with no native form: refused in strict mode, as the json gem
@@ -292,15 +270,13 @@ impl<'a> Generator<'a> {
         Ok(state)
     }
 
-    fn integer(&mut self, n: Integer) -> Result<(), Error> {
-        /* A Fixnum is an immediate, with no header: `has_class` is false for
-         * it and true for a Bignum, which lives on the heap. */
-        if !n.has_class(self.ruby.class_integer()) {
-            let i = n.to_i64()?;
-            let mut buf = itoa_buf();
-            let s = itoa(i, &mut buf);
-            return self.put(s);
-        }
+    fn fixnum(&mut self, n: Integer) -> Result<(), Error> {
+        let mut buf = itoa_buf();
+        let s = itoa(n.to_i64()?, &mut buf);
+        self.put(s)
+    }
+
+    fn bignum(&mut self, n: Integer) -> Result<(), Error> {
         let digits = nupur::string::read_bytes(n.to_decimal(self.ruby)?)?;
         self.put(&digits)
     }
@@ -344,54 +320,33 @@ impl<'a> Generator<'a> {
             let text = utf8_text(self.ruby, s)?;
             return self.escaped(text.as_str().as_bytes(), mode);
         }
-        /* The bytes go straight into the output, between the quotes; they
-         * are checked there, and only a string that needs escaping is
-         * moved out to `scratch` and escaped back from it. */
-        let n = s.len();
-        self.out
-            .try_reserve(n.saturating_add(2))
-            .map_err(|_| no_memory())?;
-        self.out.push(b'"');
-        let start = self.out.len();
-        match s.append_to(0, &mut self.out) {
-            Ok(got) if got == n => {}
-            _ => {
-                return Err(nupur::rb::error::internal_error(
-                    "a String changed under a copy",
-                ))
-            }
-        }
-        let body = &self.out[start..];
-        if !body.is_ascii() {
+        /* Ruby's answer for the String's UTF-8 (its cached coderange, or a
+         * scan Ruby then keeps), as the json gem asks it. The coderange is
+         * Ruby's own invariant, not outside input: were it wrong, the output
+         * would hold the same bytes the String does, never a memory error. */
+        if !s.ruby_knows_utf8()? {
             if s.is_binary() {
-                let b = body.iter().find(|b| !b.is_ascii()).copied().unwrap_or(0);
+                let b = s.with_bytes(|b| b.iter().find(|b| !b.is_ascii()).copied().unwrap_or(0));
                 return Err(generator_error(format_args!(
                     "\"\\x{b:02X}\" from ASCII-8BIT to UTF-8"
                 )));
             }
-            if core::str::from_utf8(body).is_err() {
-                return Err(generator_error(
-                    "source sequence is illegal/malformed utf-8",
-                ));
-            }
+            return Err(generator_error(
+                "source sequence is illegal/malformed utf-8",
+            ));
         }
-        let first = escape::first_needing(body, mode);
-        if first < body.len() {
-            self.scratch.clear();
-            let rest = &self.out[start + first..];
-            self.scratch
-                .try_reserve(rest.len())
-                .map_err(|_| no_memory())?;
-            self.scratch.extend_from_slice(rest);
-            self.out.truncate(start + first);
-            let need = escape::max_len(&self.scratch).saturating_add(1);
-            self.out.try_reserve(need).map_err(|_| no_memory())?;
-            escape::write(&self.scratch, mode, &mut self.out);
-        } else {
-            self.room(1)?;
-        }
-        self.out.push(b'"');
-        Ok(())
+        /* Read in place and escaped as it is copied, in one pass: the bytes
+         * are lent to a closure that can touch no Ruby (`with_bytes`). */
+        let out = &mut self.out;
+        #[cfg_attr(
+            dylint_lib = "makiri_lints",
+            allow(
+                ruby_in_gvl_released_body,
+                reason = "escape.rs imports nothing of Nupur's or Ruby's: it reads bytes and writes bytes"
+            )
+        )]
+        let written = s.with_bytes(|b| escape::write_quoted(b, mode, out));
+        written.map_err(|()| no_memory())
     }
 
     /// `bytes`, UTF-8, as a JSON string.

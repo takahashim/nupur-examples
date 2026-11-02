@@ -17,6 +17,8 @@
 #![warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod eisel_lemire;
+mod eisel_lemire_table;
 mod errors;
 mod escape;
 mod fpconv;
@@ -197,13 +199,28 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let source = string_arg(a.required(0))?;
     let mut opts = parse::Options::default();
     parser_options(options_hash(a.optional(0))?, &mut opts)?;
-    let text = nupur::string::read_utf8(ruby, source, |_| None::<()>).map_err(|e| match e {
-        nupur::string::ReadError::Raised(e) => e,
-        nupur::string::ReadError::Oom => errors::no_memory(),
-        _ => errors::parser_error("source is not valid UTF-8"),
-    })?;
-    let mut p = parse::Parser::new(ruby, &opts, text.as_str().as_bytes());
-    p.document()
+    /* Another encoding is transcoded to a UTF-8 copy first, as the json
+     * gem transcodes it. */
+    if !source.reads_as_utf8_bytes() {
+        let text = nupur::string::read_utf8(ruby, source, |_| None::<()>).map_err(|e| match e {
+            nupur::string::ReadError::Raised(e) => e,
+            nupur::string::ReadError::Oom => errors::no_memory(),
+            _ => errors::parser_error("source is not valid UTF-8"),
+        })?;
+        return parse::Parser::new(ruby, &opts, text.as_str().as_bytes()).document();
+    }
+    /* Read in place, with no copy, while Ruby keeps the String from
+     * changing (`with_locked_bytes`). Its UTF-8 is Ruby's answer when Ruby
+     * has one (the coderange it caches, or keeps after a scan); an
+     * ASCII-8BIT source, read as UTF-8 bytes as the json gem reads it, is
+     * checked by std's validator. */
+    let known = source.ruby_knows_utf8()?;
+    source.with_locked_bytes(|bytes| {
+        if !known && core::str::from_utf8(bytes).is_err() {
+            return Err(errors::parser_error("source is not valid UTF-8"));
+        }
+        parse::Parser::new(ruby, &opts, bytes).document()
+    })?
 }
 
 /* ---- Init ---- */

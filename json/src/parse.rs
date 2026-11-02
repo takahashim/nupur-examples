@@ -55,6 +55,14 @@ pub struct Parser<'a> {
     stack_low: fn() -> bool,
     /// A string's bytes, decoded; reused from one string to the next.
     scratch: Vec<u8>,
+    /// The keys made so far, by their bytes in the input.
+    keys: KeyCache,
+    /// Values gathered for the containers being read, innermost last: on
+    /// the stack of the `parse` call, inside the parser, where the GC's
+    /// stack scan sees them. Each container's run starts where the stack
+    /// stood when it began.
+    stack: [Value; VSTACK],
+    top: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -66,6 +74,9 @@ impl<'a> Parser<'a> {
             pos: 0,
             stack_low: nupur::stack::stack_probe(ruby),
             scratch: Vec::new(),
+            keys: KeyCache::new(ruby),
+            stack: [ruby.qnil(); VSTACK],
+            top: 0,
         }
     }
 
@@ -119,14 +130,45 @@ impl<'a> Parser<'a> {
 
     /* ---- whitespace and comments ---- */
 
-    #[inline]
+    /// Skip whitespace (and comments, under `allow_comments`). Most calls
+    /// find none, so that case returns here, inlined; a run is
+    /// `skip_ws_run`'s.
+    #[inline(always)]
     fn skip_ws(&mut self) -> Result<(), Error> {
+        match self.s.get(self.pos) {
+            /* One space alone - the one after a colon, mostly. */
+            Some(b' ')
+                if !matches!(
+                    self.s.get(self.pos + 1),
+                    Some(b' ' | b'\t' | b'\n' | b'\r' | b'/')
+                ) =>
+            {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') => self.skip_ws_run(),
+            _ => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn skip_ws_run(&mut self) -> Result<(), Error> {
         let s = self.s;
         let mut i = self.pos;
         loop {
-            /* A run of indentation, eight spaces at a time. */
-            while s.get(i..i + 8) == Some(b"        ") {
-                i += 8;
+            /* A run of spaces - indentation - eight bytes at a time: the
+             * first byte that is not a space is found in one step, from the
+             * word's trailing zero bytes once spaces are xored away. */
+            while let Some(chunk) = s.get(i..i + 8) {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(chunk);
+                let x = u64::from_le_bytes(word) ^ 0x2020_2020_2020_2020;
+                if x == 0 {
+                    i += 8;
+                    continue;
+                }
+                i += usize::try_from(x.trailing_zeros() / 8).unwrap_or(0);
+                break;
             }
             match s.get(i) {
                 Some(b' ' | b'\t' | b'\n' | b'\r') => i += 1,
@@ -187,8 +229,8 @@ impl<'a> Parser<'a> {
             Some(b'{') => self.object(depth + 1),
             Some(b'[') => self.array(depth + 1),
             Some(b'"') => {
-                self.string()?;
-                self.make_string(false)
+                let t = self.string()?;
+                self.make_string(t)
             }
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(b't') => self.literal(b"true", ruby.qtrue()),
@@ -242,7 +284,11 @@ impl<'a> Parser<'a> {
                 "nesting of {depth} is too deep"
             )));
         }
-        if depth > HARD_DEPTH || (self.stack_low)() {
+        /* The native stack is asked every eighth level: Ruby's check keeps
+         * a margin (16 KiB) that eight of these frames stay well inside,
+         * and asking reads thread-local state, which every container
+         * would otherwise pay for. */
+        if depth > HARD_DEPTH || (depth.is_multiple_of(8) && (self.stack_low)()) {
             return Err(nesting_error(format_args!(
                 "nesting of {depth} is too deep for the native stack"
             )));
@@ -260,23 +306,23 @@ impl<'a> Parser<'a> {
             return self.finish(a.as_value());
         }
         self.check_depth(depth)?;
-        /* Elements are gathered on this frame, where the GC sees them, and
-         * go into the Array BATCH at a time: one protected call per batch
+        /* Elements go on the parser's value stack, where the GC sees them,
+         * and into the Array BATCH at a time: one protected call per batch
          * rather than one per push. */
-        let mut buf = [ruby.qnil(); BATCH];
-        let mut n = 0;
+        let base = self.top;
         let mut a: Option<nupur::rb::RArray> = None;
         loop {
             self.skip_ws()?;
             let v = self.value(depth)?;
-            if let Some(slot) = buf.get_mut(n) {
-                *slot = v;
+            if self.top - base == BATCH || self.top == VSTACK {
+                a = Some(flush_array(
+                    ruby,
+                    a,
+                    self.stack.get(base..self.top).unwrap_or_default(),
+                )?);
+                self.top = base;
             }
-            n += 1;
-            if n == BATCH {
-                a = Some(flush_array(ruby, a, &buf[..n])?);
-                n = 0;
-            }
+            self.push(v, &mut a)?;
             self.skip_ws()?;
             match self.peek() {
                 Some(b',') => {
@@ -299,18 +345,40 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let a = if n > 0 || a.is_none() {
-            flush_array(ruby, a, &buf[..n])?
+        let pending = self.stack.get(base..self.top).unwrap_or_default();
+        let a = if !pending.is_empty() || a.is_none() {
+            flush_array(ruby, a, pending)?
         } else {
             a.ok_or_else(|| nupur::rb::error::internal_error("an Array not made"))?
         };
+        self.top = base;
         self.finish(a.as_value())
+    }
+
+    /// `v` onto the value stack - or, with no room left on it (a deep
+    /// nesting, every level holding a batch), straight into the Array.
+    #[inline]
+    fn push(&mut self, v: Value, a: &mut Option<nupur::rb::RArray>) -> Result<(), Error> {
+        if let Some(slot) = self.stack.get_mut(self.top) {
+            *slot = v;
+            self.top += 1;
+            return Ok(());
+        }
+        match a {
+            Some(a) => nupur::build::push(*a, v),
+            None => {
+                *a = Some(nupur::build::ary_from(self.ruby, &[v])?);
+                Ok(())
+            }
+        }
     }
 
     fn object(&mut self, depth: u64) -> Result<Value, Error> {
         let object_start = self.pos;
+        let base = self.top;
         match self.object_body(depth, true) {
             Err(Dup) => {
+                self.top = base;
                 /* A duplicate key was in one of the batches. Read the object
                  * again pair by pair, which finds the first one and words
                  * the error with it; the text is the same, so it will. */
@@ -341,8 +409,7 @@ impl<'a> Parser<'a> {
             return Ok(self.finish(h.as_value())?);
         }
         self.check_depth(depth)?;
-        let mut buf = [ruby.qnil(); 2 * BATCH];
-        let mut n = 0; // values in `buf`, two a pair
+        let base = self.top;
         let mut expected = 0; // keys `h` holds once every pair so far is in
         loop {
             self.skip_ws()?;
@@ -351,8 +418,8 @@ impl<'a> Parser<'a> {
                 None => return Err(self.error_here("unexpected end of input").into()),
                 Some(_) => return Err(self.error_with_rest("expected object key, got").into()),
             }
-            self.string()?;
-            let key = self.make_key()?;
+            let t = self.string()?;
+            let key = self.make_key(t)?;
             self.skip_ws()?;
             if self.peek() != Some(b':') {
                 return Err(self.error_here("expected ':' after object key").into());
@@ -361,24 +428,27 @@ impl<'a> Parser<'a> {
             self.skip_ws()?;
             let v = self.value(depth)?;
             expected += 1;
-            if batched {
-                if let Some(k) = buf.get_mut(n) {
-                    *k = key.value();
+            if batched && self.top + 2 <= VSTACK {
+                if self.top - base == 2 * BATCH {
+                    self.flush_object(h, base, expected - 1)?;
                 }
-                if let Some(slot) = buf.get_mut(n + 1) {
-                    *slot = v;
-                }
-                n += 2;
-                if n == 2 * BATCH {
-                    self.flush_object(h, &buf[..n], expected)?;
-                    n = 0;
-                }
+                self.stack[self.top] = key.value();
+                self.stack[self.top + 1] = v;
+                self.top += 2;
             } else {
+                /* Pair by pair: to name a duplicate, or with no room left on
+                 * the value stack. Anything batched goes in first. */
+                if self.top > base {
+                    self.flush_object(h, base, expected - 1)?;
+                }
                 nupur::build::aset(h, key.value(), v)?;
                 if !self.opts.allow_duplicate_key && h.len() != expected {
-                    self.pos = object_start;
-                    let name = key_name(key)?;
-                    return Err(self.error_here(&format!("duplicate key {name:?}")).into());
+                    if !batched {
+                        self.pos = object_start;
+                        let name = key_name(key)?;
+                        return Err(self.error_here(&format!("duplicate key {name:?}")).into());
+                    }
+                    return Err(Dup);
                 }
             }
             self.skip_ws()?;
@@ -405,16 +475,19 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if batched && n > 0 {
-            self.flush_object(h, &buf[..n], expected)?;
+        if self.top > base {
+            self.flush_object(h, base, expected)?;
         }
         Ok(self.finish(h.as_value())?)
     }
 
-    /// `pairs` into `h`, which then holds `expected` keys unless one was a
-    /// duplicate - refused, unless `allow_duplicate_key`.
-    fn flush_object(&self, h: RHash, pairs: &[Value], expected: usize) -> Result<(), ObjectError> {
+    /// The pairs on the value stack from `base` into `h`, which then holds
+    /// `expected` keys unless one was a duplicate - refused, unless
+    /// `allow_duplicate_key`. The stack is popped back to `base`.
+    fn flush_object(&mut self, h: RHash, base: usize, expected: usize) -> Result<(), ObjectError> {
+        let pairs = self.stack.get(base..self.top).unwrap_or_default();
         nupur::build::hash_insert_pairs(h, pairs)?;
+        self.top = base;
         if !self.opts.allow_duplicate_key && h.len() != expected {
             return Err(Dup);
         }
@@ -431,15 +504,22 @@ impl<'a> Parser<'a> {
 
     /* ---- strings ---- */
 
-    /// The string at the cursor, decoded into `scratch`.
-    fn string(&mut self) -> Result<(), Error> {
+    /// The string at the cursor, decoded: in place in the input when it
+    /// holds no escape (the common case, with no copy), else into
+    /// `scratch`.
+    fn string(&mut self) -> Result<Text, Error> {
         let start = self.pos;
         self.pos += 1; // '"'
+        let body = self.pos;
+        let controls = !self.opts.allow_control_characters;
+        self.pos = plain_run(self.s, self.pos, controls);
+        if self.peek() == Some(b'"') {
+            self.pos += 1;
+            return Ok(Text::Input(body, self.pos - 1));
+        }
         self.scratch.clear();
+        let mut run_start = body;
         loop {
-            /* A run with nothing to decode is copied in one step. */
-            let run_start = self.pos;
-            self.pos = plain_run(self.s, self.pos, !self.opts.allow_control_characters);
             let run = &self.s[run_start..self.pos];
             self.scratch
                 .try_reserve(run.len())
@@ -452,13 +532,24 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'"') => {
                     self.pos += 1;
-                    return Ok(());
+                    return Ok(Text::Scratch);
                 }
                 Some(b'\\') => self.escape()?,
                 Some(_) => {
                     return Err(self.error_with_rest("invalid ASCII control character in string:"))
                 }
             }
+            run_start = self.pos;
+            self.pos = plain_run(self.s, self.pos, controls);
+        }
+    }
+
+    /// The bytes a decoded string spells.
+    #[inline]
+    fn text(&self, t: Text) -> &[u8] {
+        match t {
+            Text::Input(a, b) => self.s.get(a..b).unwrap_or_default(),
+            Text::Scratch => &self.scratch,
         }
     }
 
@@ -550,105 +641,182 @@ impl<'a> Parser<'a> {
     }
 
     /// The decoded string as a Ruby String: frozen and deduplicated under
-    /// `freeze`, as a key always is.
-    fn make_string(&mut self, interned: bool) -> Result<Value, Error> {
+    /// `freeze`.
+    fn make_string(&mut self, t: Text) -> Result<Value, Error> {
         let ruby = self.ruby;
-        let s = if interned || self.opts.freeze {
-            nupur::string::interned_utf8(ruby, &self.scratch)?
+        let bytes = self.text(t);
+        let s = if self.opts.freeze {
+            nupur::string::interned_utf8(ruby, bytes)?
         } else {
-            nupur::string::utf8_str(ruby, &self.scratch)?
+            nupur::string::utf8_str(ruby, bytes)?
         };
         Ok(s.as_value())
     }
 
     /// The decoded string as a key: a Symbol under `symbolize_names`, else a
-    /// frozen, deduplicated String (Ruby freezes a String key anyway).
-    fn make_key(&mut self) -> Result<Key, Error> {
-        if self.opts.symbolize_names {
-            let name = core::str::from_utf8(&self.scratch)
-                .map_err(|_| nupur::rb::error::internal_error("a key that is not UTF-8"))?;
-            return Ok(Key::Sym(nupur::build::symbol(self.ruby, name)?));
+    /// frozen, deduplicated String (Ruby freezes a String key anyway). A key
+    /// with no escape is looked up in `keys` first, as the json gem keeps a
+    /// cache of its own: a document repeats its keys, and a hit costs no
+    /// call into Ruby at all.
+    fn make_key(&mut self, t: Text) -> Result<Key, Error> {
+        if let Text::Input(a, b) = t {
+            if let Some(v) = self.keys.get(self.s, a, b) {
+                return Ok(v);
+            }
         }
-        Ok(Key::Str(nupur::string::interned_utf8(
-            self.ruby,
-            &self.scratch,
-        )?))
+        let key = if self.opts.symbolize_names {
+            let name = core::str::from_utf8(self.text(t))
+                .map_err(|_| nupur::rb::error::internal_error("a key that is not UTF-8"))?;
+            Key::Sym(nupur::build::symbol(self.ruby, name)?)
+        } else {
+            Key::Str(nupur::string::interned_utf8(self.ruby, self.text(t))?)
+        };
+        if let Text::Input(a, b) = t {
+            self.keys.put(self.s, a, b, key);
+        }
+        Ok(key)
     }
 
     /* ---- numbers ---- */
 
+    /// The number at the cursor, as the json gem reads one: the digits
+    /// accumulated into a mantissa as they are scanned and the exponent
+    /// worked out from the point and the `e`, with no text made again. A
+    /// float of at most 18 digits is Eisel-Lemire's (json's own port of it);
+    /// a longer one, std's correctly rounded parse, as json defers to
+    /// Ruby's `strtod`. An integer of at most 18 digits is made from the
+    /// mantissa; a longer one from its digits, which may make a Bignum.
     fn number(&mut self) -> Result<Value, Error> {
         let ruby = self.ruby;
-        let start = self.pos;
         let s = self.s;
+        let start = self.pos;
         let mut i = self.pos;
-        if s.get(i) == Some(&b'-') {
+        let negative = s.get(i) == Some(&b'-');
+        if negative {
             i += 1;
             if self.opts.allow_nan && s.get(i..i + 8) == Some(b"Infinity") {
                 self.pos = i + 8;
                 return Ok(nupur::build::float(ruby, f64::NEG_INFINITY)?.as_value());
             }
         }
-        let digits = |i: &mut usize| {
+        let mut mantissa: u64 = 0;
+        let digits = |i: &mut usize, acc: &mut u64| {
             let from = *i;
-            while s.get(*i).is_some_and(u8::is_ascii_digit) {
+            while let Some(&d) = s.get(*i) {
+                if !d.is_ascii_digit() {
+                    break;
+                }
+                *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
                 *i += 1;
             }
             *i - from
         };
         let int_start = i;
-        let n = digits(&mut i);
-        let bad = n == 0 || (n > 1 && s.get(int_start) == Some(&b'0'));
-        let mut float = false;
-        let mut bad_tail = false;
-        if !bad && s.get(i) == Some(&b'.') {
-            i += 1;
-            float = true;
-            bad_tail |= digits(&mut i) == 0;
-        }
-        if !bad && !bad_tail && matches!(s.get(i), Some(b'e' | b'E')) {
-            i += 1;
-            float = true;
-            if matches!(s.get(i), Some(b'+' | b'-')) {
-                i += 1;
-            }
-            bad_tail |= digits(&mut i) == 0;
-        }
-        if bad || bad_tail {
+        let mut mantissa_digits = digits(&mut i, &mut mantissa);
+        let bad = mantissa_digits == 0 || (mantissa_digits > 1 && s.get(int_start) == Some(&b'0'));
+        if bad {
             self.pos = start;
             return Err(self.error_with_rest("invalid number:"));
         }
+        let mut integer = true;
+        let mut point = None;
+        if s.get(i) == Some(&b'.') {
+            integer = false;
+            point = Some(mantissa_digits);
+            i += 1;
+            let frac = digits(&mut i, &mut mantissa);
+            if frac == 0 {
+                self.pos = start;
+                return Err(self.error_with_rest("invalid number:"));
+            }
+            mantissa_digits += frac;
+        }
+        let mut exponent: i64 = 0;
+        if matches!(s.get(i), Some(b'e' | b'E')) {
+            integer = false;
+            i += 1;
+            let negative_exponent = s.get(i) == Some(&b'-');
+            if matches!(s.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            let mut abs: u64 = 0;
+            let n = digits(&mut i, &mut abs);
+            if n == 0 {
+                self.pos = start;
+                return Err(self.error_with_rest("invalid number:"));
+            }
+            /* json's saturation: a huge exponent is past either end. */
+            exponent = if n >= 20 || abs > i64::MAX as u64 {
+                if negative_exponent {
+                    i64::from(i32::MIN)
+                } else {
+                    i64::from(i32::MAX)
+                }
+            } else {
+                let e = i64::try_from(abs).unwrap_or(i64::MAX);
+                if negative_exponent {
+                    -e
+                } else {
+                    e
+                }
+            };
+        }
         self.pos = i;
         let text = &s[start..i];
-        if float {
-            /* Correctly rounded, as Ruby's own strtod is; past the range it
-             * is an infinity, as the json gem answers. */
-            let d = core::str::from_utf8(text)
-                .ok()
-                .and_then(|t| t.parse::<f64>().ok())
-                .ok_or_else(|| {
-                    nupur::rb::error::internal_error("a checked number did not parse")
-                })?;
-            return Ok(nupur::build::float(ruby, d)?.as_value());
-        }
-        /* Up to 18 digits always fit an i64: read here, with no String. */
-        let (neg, digits) = match text.split_first() {
-            Some((b'-', rest)) => (true, rest),
-            _ => (false, text),
-        };
-        if digits.len() <= 18 {
-            let mut n: i64 = 0;
-            for &d in digits {
-                n = n * 10 + i64::from(d - b'0');
+
+        if integer {
+            if mantissa_digits <= 18 {
+                let n = i64::try_from(mantissa).unwrap_or(i64::MAX);
+                return Ok(nupur::build::int(ruby, if negative { -n } else { n })?.as_value());
             }
-            return Ok(nupur::build::int(ruby, if neg { -n } else { n })?.as_value());
+            return Ok(nupur::build::int_from_decimal(ruby, text)?.as_value());
         }
-        Ok(nupur::build::int_from_decimal(ruby, text)?.as_value())
+
+        if let Some(p) = point {
+            exponent -= i64::try_from(mantissa_digits - p).unwrap_or(0);
+        }
+        let digits_i = i64::try_from(mantissa_digits).unwrap_or(i64::MAX);
+        let d = if exponent >= i64::from(i32::MAX) {
+            if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else if exponent <= i64::from(i32::MIN) {
+            if negative {
+                -0.0
+            } else {
+                0.0
+            }
+        } else if mantissa_digits > 18 || digits_i + exponent < -307 {
+            if digits_i + exponent < -324 {
+                if negative {
+                    -0.0
+                } else {
+                    0.0
+                }
+            } else {
+                /* Correctly rounded, as Ruby's own strtod is. */
+                core::str::from_utf8(text)
+                    .ok()
+                    .and_then(|t| t.parse::<f64>().ok())
+                    .ok_or_else(|| {
+                        nupur::rb::error::internal_error("a checked number did not parse")
+                    })?
+            }
+        } else {
+            crate::eisel_lemire::s2d(exponent, mantissa, negative)
+        };
+        Ok(nupur::build::float(ruby, d)?.as_value())
     }
 }
 
 /// How many elements, or pairs, go into an Array or a Hash in one call.
-const BATCH: usize = 16;
+const BATCH: usize = 32;
+
+/// The value stack's size: BATCH-sized runs for 32 levels of nesting
+/// before a level falls back to one call per element.
+const VSTACK: usize = 2048;
 
 /// Why an object was not read: an error, or a duplicate key found in a
 /// batch, whose name a second, pair-by-pair read finds.
@@ -717,6 +885,83 @@ fn plain_run(s: &[u8], mut i: usize, controls: bool) -> usize {
         i += 1;
     }
     i
+}
+
+/// Where a decoded string's bytes are.
+#[derive(Clone, Copy)]
+enum Text {
+    /// In the input, between these offsets: it held no escape.
+    Input(usize, usize),
+    /// In the parser's `scratch`.
+    Scratch,
+}
+
+/// The keys of one parse, by their bytes in the input: a direct-mapped
+/// table of `SLOTS` entries, each the offsets of a key's bytes and the
+/// String or Symbol made for it. It lives in the parser, on the stack of
+/// the `parse` call, where the GC sees the values; a key past
+/// `MAX_KEY` bytes is not kept.
+struct KeyCache {
+    spans: [(u32, u32); SLOTS],
+    keys: [Value; SLOTS],
+}
+
+const SLOTS: usize = 256;
+const MAX_KEY: usize = 48;
+
+impl KeyCache {
+    fn new(ruby: &Ruby) -> KeyCache {
+        KeyCache {
+            spans: [(0, 0); SLOTS],
+            keys: [ruby.qnil(); SLOTS],
+        }
+    }
+
+    #[inline]
+    fn slot(bytes: &[u8]) -> usize {
+        /* FNV-1a, folded to the table. */
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in bytes {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+        usize::try_from(h).unwrap_or(0) % SLOTS
+    }
+
+    #[inline]
+    fn get(&self, s: &[u8], a: usize, b: usize) -> Option<Key> {
+        let bytes = s.get(a..b)?;
+        if bytes.len() > MAX_KEY {
+            return None;
+        }
+        let i = Self::slot(bytes);
+        let (ca, cb) = self.spans[i];
+        if cb == 0 {
+            return None;
+        }
+        let cached = s.get(usize::try_from(ca).ok()?..usize::try_from(cb).ok()?)?;
+        if cached != bytes {
+            return None;
+        }
+        let v = self.keys[i];
+        Some(match nupur::rb::Symbol::from_value(v) {
+            Some(sym) => Key::Sym(sym),
+            None => Key::Str(nupur::rb::RString::from_value(v)?),
+        })
+    }
+
+    #[inline]
+    fn put(&mut self, s: &[u8], a: usize, b: usize, key: Key) {
+        let Some(bytes) = s.get(a..b) else { return };
+        if bytes.is_empty() || bytes.len() > MAX_KEY {
+            return;
+        }
+        let (Ok(ca), Ok(cb)) = (u32::try_from(a), u32::try_from(b)) else {
+            return;
+        };
+        let i = Self::slot(bytes);
+        self.spans[i] = (ca, cb);
+        self.keys[i] = key.value();
+    }
 }
 
 #[derive(Clone, Copy)]
