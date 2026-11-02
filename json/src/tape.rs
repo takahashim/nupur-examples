@@ -18,7 +18,7 @@ pub enum Entry {
     False,
     Int(i64),
     Float(f64),
-    /// An integer past an `i64`: its decimal digits, in the source.
+    /// An integer past an `i64`: its decimal digits, in `strings`.
     Big {
         off: u32,
         len: u32,
@@ -28,7 +28,8 @@ pub enum Entry {
         off: u32,
         len: u32,
     },
-    /// A string with an escape: its decoded bytes, in `strings`.
+    /// A string with an escape, or one an edit put in: its decoded bytes,
+    /// in `strings`.
     Esc {
         off: u32,
         len: u32,
@@ -51,25 +52,41 @@ pub enum Entry {
 const _: () = assert!(core::mem::size_of::<Entry>() == 16);
 
 /// Where a container's text lies in the source, from its bracket to the one
-/// past its closing bracket; and whether that text is canonical - exactly
-/// the bytes the tape's writer would write for it, so a writer may copy it.
+/// past its closing bracket; whether it was given there at all (an edit
+/// makes containers that were not, and changes those around them); and
+/// whether that text is canonical - exactly the bytes the tape's writer
+/// would write for it, so a writer may copy it.
 #[derive(Clone, Copy, Debug)]
 pub struct Span {
     pub start: u32,
     pub stop: u32,
+    pub given: bool,
     pub canonical: bool,
+}
+
+impl Span {
+    /// A container's span after an edit: no text of the source is it.
+    pub const EDITED: Span = Span {
+        start: 0,
+        stop: 0,
+        given: false,
+        canonical: false,
+    };
 }
 
 pub struct Tape {
     pub entries: Vec<Entry>,
-    /// The text parsed, owned: a string with no escape points into it.
-    pub source: Vec<u8>,
-    /// The decoded bytes of the strings that held an escape.
+    /// The text parsed, owned - and shared by the documents edits make
+    /// from this one: a string with no escape points into it.
+    pub source: std::sync::Arc<Vec<u8>>,
+    /// The decoded bytes of the strings that held an escape, and the digits
+    /// of every Bignum.
     pub strings: Vec<u8>,
     /// Every container's [`Span`], in the order they open.
     pub spans: Vec<Span>,
-    /// The top-level value's text, with no whitespace around it.
-    pub root: (u32, u32),
+    /// The top-level value's text, with no whitespace around it; `None`
+    /// once an edit has changed it.
+    pub root: Option<(u32, u32)>,
 }
 
 impl Tape {
@@ -77,15 +94,18 @@ impl Tape {
     #[inline]
     pub fn text(&self, e: &Entry) -> &[u8] {
         let (buf, off, len) = match *e {
-            Entry::Str { off, len } | Entry::Big { off, len } => (&self.source, off, len),
-            Entry::Esc { off, len } => (&self.strings, off, len),
+            Entry::Str { off, len } => (&**self.source, off, len),
+            Entry::Esc { off, len } | Entry::Big { off, len } => {
+                (self.strings.as_slice(), off, len)
+            }
             _ => return &[],
         };
         let (o, l) = (off as usize, len as usize);
         buf.get(o..o + l).unwrap_or_default()
     }
 
-    /// Bytes the tape holds, for the GC's accounting.
+    /// Bytes the tape holds, for the GC's accounting (a source shared with
+    /// other documents counted in each).
     pub fn heap_size(&self) -> usize {
         self.entries.capacity() * core::mem::size_of::<Entry>()
             + self.spans.capacity() * core::mem::size_of::<Span>()
@@ -135,10 +155,10 @@ pub fn parse(source: Vec<u8>, stack_low: fn() -> bool) -> Result<Tape, ParseErro
     let b = build(&source, stack_low)?;
     Ok(Tape {
         entries: b.entries,
-        source,
+        source: std::sync::Arc::new(source),
         strings: b.strings,
         spans: b.spans,
-        root: b.root,
+        root: Some(b.root),
     })
 }
 
@@ -240,6 +260,7 @@ impl Builder<'_> {
         self.spans.push(Span {
             start: off(self.pos),
             stop: 0,
+            given: true,
             canonical: false,
         });
         let outer = core::mem::replace(&mut self.clean, true);
@@ -504,9 +525,16 @@ impl Builder<'_> {
                     .push(Entry::Int(if negative { -n } else { n }))
                     .map(|_| ());
             }
+            /* The digits go with the decoded strings, so a Bignum an edit
+             * brings in is stored as one parsed here is. */
+            let off = self.strings.len();
+            self.strings
+                .try_reserve(text.len())
+                .map_err(|_| ParseError("out of memory"))?;
+            self.strings.extend_from_slice(text);
             return self
                 .push(Entry::Big {
-                    off: start as u32,
+                    off: off as u32,
                     len: text.len() as u32,
                 })
                 .map(|_| ());
@@ -664,7 +692,7 @@ mod tests {
             [c("[-1,0,12345678901234567890]", true)]
         );
         let tape = parse(b" \n [1] \t".to_vec(), || false).ok().unwrap();
-        assert_eq!(tape.root, (3, 6));
+        assert_eq!(tape.root, Some((3, 6)));
         assert!(matches!(tape.entries[0], Entry::Array { span: 0, .. }));
     }
 

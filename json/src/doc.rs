@@ -9,7 +9,7 @@ use crate::errors::{no_memory, parser_error};
 use crate::tape::{Entry, Tape};
 
 pub struct Doc {
-    tape: Tape,
+    pub(crate) tape: Tape,
     external: External,
 }
 
@@ -68,6 +68,11 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
         crate::tape::parse(copy, probe)
     }
     .map_err(|e| parser_error(e.0))?;
+    wrap_tape(ruby, tape)
+}
+
+/// A document over `tape`, its heap reported to the GC.
+pub(crate) fn wrap_tape(ruby: &Ruby, tape: Tape) -> Result<Value, Error> {
     let class = DOC_CLASS.defined(ruby)?;
     let heap = tape.heap_size();
     let roots: [Value; 0] = [];
@@ -139,7 +144,7 @@ fn node_or_value(ruby: &Ruby, doc_value: Value, tape: &Tape, i: usize) -> Result
 /// The index one step - a key (String or Symbol) of an object, an index
 /// (Integer, negative from the end) of an array - reaches from `at`, or
 /// `None` where it reaches nothing.
-fn step(tape: &Tape, at: usize, key: Value) -> Result<Option<usize>, Error> {
+pub(crate) fn step(tape: &Tape, at: usize, key: Value) -> Result<Option<usize>, Error> {
     match tape.entries.get(at) {
         Some(Entry::Object { len, .. }) => {
             let key = nupur::string::read_bytes(nupur::args::name_arg(key)?)?;
@@ -283,18 +288,22 @@ pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
 }
 
 /// `#raw_json`: this place's text as it was given - its whitespace, number
-/// forms and escapes kept - with none around it.
+/// forms and escapes kept - with none around it. A place an edit changed
+/// has no such text, and raises.
 pub fn raw_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (doc, _, at) = resolve(this)?;
     let tape: &Tape = &doc.data().tape;
-    let (start, stop) = if at == 0 {
+    let given = if at == 0 {
         tape.root
     } else {
         let sp = tape.entries.get(at).and_then(|e| tape.span(e));
         let sp =
             sp.ok_or_else(|| nupur::rb::error::internal_error("a Node that is not a container"))?;
-        (sp.start, sp.stop)
+        sp.given.then_some((sp.start, sp.stop))
     };
+    let (start, stop) = given.ok_or_else(|| {
+        crate::errors::json_error("raw_json: an edit changed this place, so no source text is it")
+    })?;
     Ok(nupur::string::utf8_str(ruby, tape.source_text(start, stop))?.as_value())
 }
 
@@ -688,7 +697,7 @@ fn write_scalar(tape: &Tape, e: &Entry, out: &mut Vec<u8>) -> Result<(), ()> {
 }
 
 /// The index past the value at `i`.
-fn skip(tape: &Tape, i: usize) -> usize {
+pub(crate) fn skip(tape: &Tape, i: usize) -> usize {
     match tape.entries.get(i) {
         Some(Entry::Array { end, .. } | Entry::Object { end, .. }) => *end as usize,
         _ => i + 1,

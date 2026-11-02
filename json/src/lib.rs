@@ -18,6 +18,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod doc;
+mod edit;
 mod eisel_lemire;
 mod eisel_lemire_table;
 mod errors;
@@ -31,7 +32,7 @@ use nupur::args::{scan, string_arg, Shape};
 use nupur::function;
 use nupur::rb::{prelude::*, Error, ExceptionClass, RHash, RbConst, Ruby, Symbol, Value};
 
-use errors::{GENERATOR_ERROR, JSON_ERROR, NESTING_ERROR, PARSER_ERROR};
+use errors::{GENERATOR_ERROR, JSON_ERROR, NESTING_ERROR, PARSER_ERROR, PATH_ERROR};
 
 /// `NupurJSON::InternalError`: a broken invariant; a panic reaches Ruby as
 /// one. An `Exception`, so a bare `rescue` lets it through.
@@ -261,6 +262,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     let json_error = m.define_error("JSONError", ruby.exception_standard_error())?;
     JSON_ERROR.set(json_error)?;
     GENERATOR_ERROR.set(m.define_error("GeneratorError", json_error)?)?;
+    PATH_ERROR.set(m.define_error("PathError", json_error)?)?;
     let parser_error = m.define_error("ParserError", json_error)?;
     PARSER_ERROR.set(parser_error)?;
     NESTING_ERROR.set(m.define_error("NestingError", parser_error)?)?;
@@ -292,6 +294,8 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         class.define_method("object?", nupur::method!(doc::is_object, 0))?;
     }
     doc_class.define_method("__to_structs", nupur::method!(doc::to_structs, 2))?;
+    doc_class.define_method("set", nupur::method!(edit::set, 2))?;
+    doc_class.define_method("delete", nupur::method!(edit::delete, 1))?;
     Ok(())
 }
 

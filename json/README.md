@@ -51,6 +51,28 @@ doc.to_json                          # written from the tape: the text JSON.gene
 doc["search_metadata"].raw_json      # the place's text as given, whitespace and number forms kept
 ```
 
+`set` and `delete` answer a new document and leave the receiver as it
+was. A path is a key, an index, or an Array of them, as `dig` takes. `set`
+replaces what the path reaches. It appends when the last step is a key
+the object lacks, or an index equal to the array's size. A path through
+nothing raises `NupurJSON::PathError`; nothing is padded or created on the
+way.
+
+```ruby
+doc2 = doc.set(["statuses", 0, "text"], "edited") # the value written as generate writes it
+doc3 = doc2.delete(["statuses", 1])
+doc3["search_metadata"].raw_json                  # untouched: still the source's text
+doc3.raw_json                                     # raises NupurJSON::JSONError: an edit changed it
+```
+
+An edit copies the tape's entries once, with the new value's spliced in,
+and shares the source text with the old document. Reads cost what they
+cost on a loaded document. A place no edit touched keeps its `raw_json`
+and its whole-container copy in `to_json`. The containers around an
+edited place lose both. On twitter.json, one `set` takes about 33 µs.
+`load`, `set` and `to_json` together run 2.7 to 3.0 times faster than
+json's `parse`, the same change to the Hash, and `generate`.
+
 A document never changes after `load`, and both classes are shareable
 between Ractors as made: one document is read from several Ractors at
 once, with no copy. Speed, as a share of json's `JSON.parse` (higher is

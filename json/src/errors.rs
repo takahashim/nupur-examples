@@ -10,6 +10,17 @@ pub static GENERATOR_ERROR: RbConst<ExceptionClass> = RbConst::new();
 pub static PARSER_ERROR: RbConst<ExceptionClass> = RbConst::new();
 pub static NESTING_ERROR: RbConst<ExceptionClass> = RbConst::new();
 
+pub static PATH_ERROR: RbConst<ExceptionClass> = RbConst::new();
+
+pub fn json_error(msg: impl Message) -> Error {
+    Error::new(&JSON_ERROR, msg)
+}
+
+/// A path to edit that reaches nothing.
+pub fn path_error(msg: impl Message) -> Error {
+    Error::new(&PATH_ERROR, msg)
+}
+
 pub fn generator_error(msg: impl Message) -> Error {
     Error::new(&GENERATOR_ERROR, msg)
 }
