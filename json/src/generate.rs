@@ -69,11 +69,11 @@ pub struct Generator<'a> {
 }
 
 impl<'a> Generator<'a> {
-    pub fn new(ruby: &'a Ruby, opts: &'a Options) -> Generator<'a> {
+    pub fn new(ruby: &'a Ruby, opts: &'a Options, out: Vec<u8>) -> Generator<'a> {
         Generator {
             ruby,
             opts,
-            out: Vec::new(),
+            out,
             depth: opts.depth,
             stack_low: nupur::stack::stack_probe(ruby),
         }
@@ -85,10 +85,12 @@ impl<'a> Generator<'a> {
 
     /// Room for `n` more bytes, reserved fallibly: `NoMemoryError`, never an
     /// abort.
+    #[inline(always)]
     fn room(&mut self, n: usize) -> Result<(), Error> {
         self.out.try_reserve(n).map_err(|_| no_memory())
     }
 
+    #[inline(always)]
     fn put(&mut self, b: &[u8]) -> Result<(), Error> {
         self.room(b.len())?;
         self.out.extend_from_slice(b);

@@ -176,10 +176,27 @@ fn run_generate(ruby: &Ruby, args: &[Value], pretty: bool) -> Result<Value, Erro
         opts.array_nl = b"\n".to_vec();
     }
     generator_options(ruby, options_hash(a.optional(0))?, &mut opts)?;
-    let mut g = generate::Generator::new(ruby, &opts);
+    /* The output buffer is this thread's, kept between calls so a run of
+     * documents of a size grows it once. It is taken out while in use - a
+     * `to_json` that generates again takes a fresh one - and put back
+     * emptied, a buffer past `KEEP` bytes dropped rather than held. */
+    let out = OUT.with(|cell| cell.take());
+    let mut g = generate::Generator::new(ruby, &opts, out);
     g.value(a.required(0))?;
-    let out = g.finish();
-    Ok(nupur::string::utf8_str(ruby, &out)?.as_value())
+    let mut out = g.finish();
+    let s = nupur::string::utf8_str(ruby, &out)?;
+    if out.capacity() <= KEEP {
+        out.clear();
+        OUT.with(|cell| cell.set(out));
+    }
+    Ok(s.as_value())
+}
+
+/// The largest output buffer kept for the next call.
+const KEEP: usize = 16 << 20;
+
+thread_local! {
+    static OUT: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
 /// `generate(obj, opts = nil)`.

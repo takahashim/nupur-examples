@@ -851,40 +851,22 @@ fn flush_array(
     }
 }
 
-const ONES: u64 = 0x0101_0101_0101_0101;
-const HIGHS: u64 = 0x8080_8080_8080_8080;
+/// What ends a run of plain bytes in a string's body: a `"`, a `\\`, and -
+/// unless `allow_control_characters` - a control character.
+const STRING_END: nupur::bytes::ByteSet = nupur::bytes::ByteSet::new(0x20, b"\"\\", false);
+const STRING_END_CONTROLS_ALLOWED: nupur::bytes::ByteSet =
+    nupur::bytes::ByteSet::new(0, b"\"\\", false);
 
-#[inline(always)]
-fn has_less(x: u64, n: u8) -> bool {
-    x.wrapping_sub(ONES.wrapping_mul(u64::from(n))) & !x & HIGHS != 0
-}
-
-#[inline(always)]
-fn has_byte(x: u64, b: u8) -> bool {
-    has_less(x ^ ONES.wrapping_mul(u64::from(b)), 1)
-}
-
-/// The first index from `i` in a string's body that ends a run of plain
-/// bytes - a `"`, a `\\`, or (with `controls`) a control character - or
-/// `s.len()`. Eight bytes at a time, then one.
+/// The first index from `i` that ends a run of plain bytes in a string's
+/// body, or `s.len()`: sixteen bytes at a time (Nupur's `bytes::find`).
 #[inline]
-fn plain_run(s: &[u8], mut i: usize, controls: bool) -> usize {
-    while let Some(chunk) = s.get(i..i + 8) {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(chunk);
-        let x = u64::from_le_bytes(word);
-        if has_byte(x, b'"') || has_byte(x, b'\\') || (controls && has_less(x, 0x20)) {
-            break;
-        }
-        i += 8;
-    }
-    while let Some(&b) = s.get(i) {
-        if b == b'"' || b == b'\\' || (controls && b < 0x20) {
-            return i;
-        }
-        i += 1;
-    }
-    i
+fn plain_run(s: &[u8], i: usize, controls: bool) -> usize {
+    let set = if controls {
+        &STRING_END
+    } else {
+        &STRING_END_CONTROLS_ALLOWED
+    };
+    nupur::bytes::find(s, i, set)
 }
 
 /// Where a decoded string's bytes are.

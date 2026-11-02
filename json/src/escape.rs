@@ -30,86 +30,22 @@ pub fn max_len(s: &[u8]) -> usize {
     s.len().saturating_mul(6)
 }
 
-const ONES: u64 = 0x0101_0101_0101_0101;
-const HIGHS: u64 = 0x8080_8080_8080_8080;
-
-/// Whether some byte of the eight in `x` is below `n` (`n` <= 128): the
-/// classic SWAR test, exact as a yes or no.
-#[inline(always)]
-fn has_less(x: u64, n: u8) -> bool {
-    x.wrapping_sub(ONES.wrapping_mul(u64::from(n))) & !x & HIGHS != 0
-}
-
-/// Whether some byte of the eight in `x` is `b`.
-#[inline(always)]
-fn has_byte(x: u64, b: u8) -> bool {
-    has_less(x ^ ONES.wrapping_mul(u64::from(b)), 1)
-}
-
-/// Whether one of eight bytes may need escaping under `mode`: a control,
-/// `"` or `\` always; `/` and U+2028's lead byte under `script_safe`;
-/// anything past ASCII under `ascii_only`. A yes is checked byte by byte.
-#[inline(always)]
-fn chunk_needs(x: u64, mode: Mode) -> bool {
-    if has_less(x, 0x20) || has_byte(x, b'"') || has_byte(x, b'\\') {
-        return true;
-    }
-    if mode.ascii_only && x & HIGHS != 0 {
-        return true;
-    }
-    mode.script_safe && (has_byte(x, b'/') || has_byte(x, 0xe2))
-}
-
-/// Which bytes may need escaping, one table per mode: a control, `"` and
+/// The bytes that may need escaping, one set per mode: a control, `"` and
 /// `\\` always; `/` and U+2028's lead byte (0xE2) under `script_safe`;
-/// every byte past ASCII under `ascii_only`. Built at compile time, read
-/// with one load a byte, as the json gem's own tables are.
-const fn table(script_safe: bool, ascii_only: bool) -> [bool; 256] {
-    let mut t = [false; 256];
-    let mut b = 0;
-    while b < 256 {
-        let c = b as u8;
-        t[b] = c < 0x20
-            || c == b'"'
-            || c == b'\\'
-            || (ascii_only && c >= 0x80)
-            || (script_safe && (c == b'/' || c == 0xe2));
-        b += 1;
-    }
-    t
-}
-
-static TABLES: [[bool; 256]; 4] = [
-    table(false, false),
-    table(true, false),
-    table(false, true),
-    table(true, true),
+/// every byte past ASCII under `ascii_only`.
+const SETS: [nupur::bytes::ByteSet; 4] = [
+    nupur::bytes::ByteSet::new(0x20, b"\"\\", false),
+    nupur::bytes::ByteSet::new(0x20, b"\"\\/\xe2", false),
+    nupur::bytes::ByteSet::new(0x20, b"\"\\", true),
+    nupur::bytes::ByteSet::new(0x20, b"\"\\/\xe2", true),
 ];
 
-#[inline(always)]
-fn table_for(mode: Mode) -> &'static [bool; 256] {
-    &TABLES[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)]
-}
-
-/// The first index from `i` whose byte may need escaping, or `s.len()`.
+/// The first index from `i` whose byte may need escaping, or `s.len()`:
+/// sixteen bytes at a time (Nupur's `bytes::find`).
 #[inline]
-fn skip_plain(s: &[u8], mut i: usize, mode: Mode) -> usize {
-    while let Some(chunk) = s.get(i..i + 8) {
-        let mut word = [0u8; 8];
-        word.copy_from_slice(chunk);
-        if chunk_needs(u64::from_le_bytes(word), mode) {
-            break;
-        }
-        i += 8;
-    }
-    let t = table_for(mode);
-    while let Some(&b) = s.get(i) {
-        if t[usize::from(b)] {
-            return i;
-        }
-        i += 1;
-    }
-    i
+fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
+    let set = &SETS[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)];
+    nupur::bytes::find(s, i, set)
 }
 
 /// `s` as a quoted JSON string, appended to `out`: its room reserved
