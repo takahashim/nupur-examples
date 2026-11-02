@@ -27,7 +27,7 @@
 use argon2::password_hash::phc::{ParamsString, Salt};
 use argon2::{Params, PasswordHash, Version, ARGON2ID_IDENT};
 use nupur::args::{integer_arg, scan, string_arg, Kwargs, Shape};
-use nupur::rb::{prelude::*, Builtin, Error, ExceptionClass, RHash, RbConst, Ruby, Symbol, Value};
+use nupur::rb::{prelude::*, Builtin, Error, ExceptionClass, RbConst, Ruby, Value};
 use nupur::string::ReadError;
 use nupur::{function, rb};
 
@@ -36,8 +36,6 @@ use nupur::{function, rb};
 /// failure of the system's: those are other classes, so a `rescue` of this
 /// one that answers "wrong password" cannot hide one.
 static ERROR: RbConst<ExceptionClass> = RbConst::new();
-/// Ruby's `ThreadError`: the lanes' threads could not be started.
-pub(crate) static THREAD_ERROR: RbConst<ExceptionClass> = RbConst::new();
 
 /// The longest PHC string `verify` reads: argon2id's, at the longest salt
 /// and output, is under 200 bytes.
@@ -55,23 +53,6 @@ pub(crate) fn no_memory() -> Error {
 /// The keywords `hash` takes. Any other is `ArgumentError`, as Ruby's own
 /// keywords are: a misspelt cost must not quietly fall back to the default.
 const HASH_KEYWORDS: [&str; 5] = ["salt", "m_cost", "t_cost", "p_cost", "output_len"];
-
-fn only_keywords(h: Option<RHash>, known: &[&str]) -> Result<(), Error> {
-    let Some(h) = h else { return Ok(()) };
-    nupur::hash::hash_foreach(h, |k, _| {
-        let name = match Symbol::from_value(k) {
-            Some(sym) => nupur::string::read_bytes(sym.name()?)?,
-            None => Vec::new(),
-        };
-        if known.iter().any(|n| n.as_bytes() == name.as_slice()) {
-            return Ok(());
-        }
-        Err(match core::str::from_utf8(&name) {
-            Ok(n) if !n.is_empty() => rb::error::arg_error(format_args!("unknown keyword: :{n}")),
-            _ => rb::error::arg_error("unknown keyword"),
-        })
-    })
-}
 
 /// Keyword `name` as a `u32`, or `default` when absent. An Integer out of
 /// range - negative, or past `u32` - is `ArgumentError`; anything but an
@@ -120,9 +101,9 @@ pub(crate) fn phc_error(e: impl core::fmt::Display) -> Error {
 /// `hash(password, salt: nil, m_cost:, t_cost:, p_cost:, output_len:)`.
 fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let a = scan(ruby, args, Shape::with_keywords(1, 0))?;
-    only_keywords(a.keywords(), &HASH_KEYWORDS)?;
-    let password = Password::copy(string_arg(a.required(0))?)?;
     let kw = Kwargs::from_scan(a.keywords());
+    kw.only(&HASH_KEYWORDS)?;
+    let password = Password::copy(string_arg(a.required(0))?)?;
 
     let m_cost = u32_kw(ruby, kw, "m_cost", Params::DEFAULT_M_COST)?;
     let t_cost = u32_kw(ruby, kw, "t_cost", Params::DEFAULT_T_COST)?;
@@ -178,7 +159,7 @@ fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
         hash: Some(hash),
     }
     .to_string();
-    Ok(nupur::string::utf8_str(ruby, phc.as_bytes())?.as_value())
+    Ok(nupur::string::utf8_str(ruby, &phc)?.as_value())
 }
 
 /// `verify(password, phc)`: whether `password` hashes to the PHC string.
@@ -226,11 +207,6 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     let internal = m.define_error("InternalError", ruby.exception_exception())?;
     rb::error::INTERNAL_ERROR.set(internal)?;
     ERROR.set(m.define_error("Error", ruby.exception_standard_error())?)?;
-    let thread_error = ruby.class_object().const_get(ruby, "ThreadError")?;
-    THREAD_ERROR.set(
-        ExceptionClass::from_value(thread_error)
-            .ok_or_else(|| rb::error::internal_error("ThreadError is not an exception class"))?,
-    )?;
 
     m.define_module_function("hash", function!(hash, -1))?;
     m.define_module_function("verify", function!(verify, 2))?;

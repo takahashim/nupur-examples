@@ -16,7 +16,7 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use nupur::rb::{Error, RString, Ruby};
 use zeroize::Zeroizing;
 
-use crate::{no_memory, phc_error, THREAD_ERROR};
+use crate::{no_memory, phc_error};
 
 /// The most memory one call may ask for, in KiB (1 GiB). Argon2's own cap
 /// is `u32::MAX` KiB; this extension fails closed well before that, and
@@ -157,7 +157,7 @@ pub fn compute(
         Ok(hashed) => hashed.map_err(phc_error)?,
         Err(e) => {
             return Err(Error::new(
-                &THREAD_ERROR,
+                nupur::rb::Builtin::ThreadError,
                 format_args!("nupur_argon2: could not start the lanes' threads: {e}"),
             ))
         }
