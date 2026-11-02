@@ -17,6 +17,7 @@
 #![warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod doc;
 mod eisel_lemire;
 mod eisel_lemire_table;
 mod errors;
@@ -24,6 +25,7 @@ mod escape;
 mod fpconv;
 mod generate;
 mod parse;
+mod tape;
 
 use nupur::args::{scan, string_arg, Shape};
 use nupur::function;
@@ -266,6 +268,15 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     m.define_module_function("generate", function!(generate, -1))?;
     m.define_module_function("pretty_generate", function!(pretty_generate, -1))?;
     m.define_module_function("parse", function!(parse, -1))?;
+
+    /* The document prototype. */
+    let doc_class = m.define_data_class("Document", None)?;
+    doc::DOC_CLASS.set(doc_class)?;
+    m.define_module_function("load", function!(doc::load, -1))?;
+    doc_class.define_method("to_ruby", nupur::method!(doc::to_ruby, 0))?;
+    doc_class.define_method("dig", nupur::method!(doc::dig, -1))?;
+    doc_class.define_method("size", nupur::method!(doc::size, 0))?;
+    doc_class.define_method("__to_structs", nupur::method!(doc::to_structs, 2))?;
     Ok(())
 }
 
