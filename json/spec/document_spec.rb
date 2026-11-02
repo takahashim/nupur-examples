@@ -92,3 +92,34 @@ RSpec.describe "NupurJSON.load" do
     end
   end
 end
+
+RSpec.describe "a NupurJSON document between Ractors" do
+  it "is shareable as made, and so is a Node of it" do
+    d = NupurJSON.load('{"a":[1,{"b":"x"}]}')
+    expect(Ractor.shareable?(d)).to be(true)
+    expect(Ractor.shareable?(d["a"])).to be(true)
+    expect(d).to be_frozen
+  end
+
+  it "is read from several Ractors at once, with no copy" do
+    skip "no Ractor" unless defined?(Ractor)
+    text = JSON.generate(Array.new(1_000) { |i| { "i" => i, "s" => "v#{i}" } })
+    d = NupurJSON.load(text)
+    rs = 4.times.map do |k|
+      Ractor.new(d, k) do |doc, n|
+        [doc.object_id, doc.dig(n * 100, "s"), doc[n].to_ruby, doc.size]
+      end
+    end
+    out = rs.map { |r| r.respond_to?(:value) ? r.value : r.take }
+    out.each_with_index do |(oid, s, h, size), n|
+      expect([oid, s, h, size]).to eq([d.object_id, "v#{n * 100}", { "i" => n, "s" => "v#{n}" }, 1_000])
+    end
+  end
+
+  it "can be loaded in one Ractor and read in another" do
+    skip "no Ractor" unless defined?(Ractor)
+    r = Ractor.new { NupurJSON.load('{"k":[1,2,3]}') }
+    d = r.respond_to?(:value) ? r.value : r.take
+    expect(d["k"].to_ruby).to eq([1, 2, 3])
+  end
+end

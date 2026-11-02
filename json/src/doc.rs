@@ -22,7 +22,9 @@ impl Payload for Doc {
     }
 }
 
-pub static DOC: TypedType<Doc, 0> = TypedType::base(c"NupurJSON::Document");
+/// Shareable between Ractors: a document never changes after `load`, and
+/// its tape is plain data (`Sync`), so any Ractor may read it at once.
+pub static DOC: TypedType<Doc, 0> = TypedType::shareable(c"NupurJSON::Document");
 pub static DOC_CLASS: RbConst<DataClass> = RbConst::new();
 
 /// The source size from which `load` releases the GVL by default: below
@@ -95,8 +97,10 @@ pub struct At {
 
 impl Payload for At {}
 
+/// Shareable, as its document is: a place is an index, and its slot holds
+/// the (shareable) document.
 pub static NODE: nupur::typed::EmbeddedType<At, 1> =
-    nupur::typed::EmbeddedType::base(c"NupurJSON::Node");
+    nupur::typed::EmbeddedType::shareable(c"NupurJSON::Node");
 pub static NODE_CLASS: RbConst<DataClass> = RbConst::new();
 
 /// The document and the tape index a receiver - a `Document` (its root) or
