@@ -33,6 +33,46 @@ options Hash when it is not. Either carries the current depth, so a
 indentation of pretty output. A key that is not a String or Symbol is read
 through its `to_s`.
 
+## Documents (`NupurJSON.load`)
+
+`load` parses into a tape, a flat array of entries, and returns a frozen
+`NupurJSON::Document`: no Hash, Array or String is made until a part is
+read. Reading a place answers a scalar as its Ruby value and a container
+as a `NupurJSON::Node`, which keeps its document alive.
+
+```ruby
+doc = NupurJSON.load(src)            # a source of 64 KiB or more is parsed with the GVL released
+doc["statuses"][0]["text"]           # => "..."
+doc.dig("statuses", 0, "user", "id") # => 1186275104
+doc["statuses"].size                 # => 100
+doc["statuses"].map { |s| s["id"] }  # Enumerable over elements, or [key, value] pairs
+doc["search_metadata"].to_ruby       # the Hashes and Arrays under a place
+doc.to_json                          # written from the tape: the text JSON.generate(to_ruby) writes
+```
+
+A document never changes after `load`, and both classes are shareable
+between Ractors as made: one document is read from several Ractors at
+once, with no copy. Speed, as a share of json's `JSON.parse` (higher is
+faster; 2026-11-02, Apple M2, Ruby 3.4.9, json 3.1.0):
+
+| corpus | load | load, then three digs | load, then to_ruby |
+| --- | ---: | ---: | ---: |
+| twitter | 2.36 | 2.35 | 0.63 |
+| citm_catalog | 2.05 | 1.98 | 0.66 |
+| canada | 1.83 | 1.75 | 0.74 |
+| ohai | 3.53 | 2.92 | 0.56 |
+| activitypub | 2.48 | 2.40 | 0.74 |
+| longtext | 2.03 | 1.94 | 0.53 |
+
+Through Ractors (`bench/ractors.rb`: 2,000 one-line documents, three
+fields read from each), `load` in four Ractors is 4.9 times json's
+`parse` in one; `parse` that makes every object - json's or this one's -
+gets slower with more Ractors, as they contend for allocation and GC.
+
+A document reads only what it is asked for, so it is the faster way when
+a part is read; making everything (`to_ruby`) is not faster than `parse`,
+and `to_json` from the tape is slower than json's `generate` (0.6x).
+
 ## What matches the json gem
 
 - **generate:** the native kinds (nil, true, false, Integer including
