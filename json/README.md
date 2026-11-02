@@ -66,11 +66,6 @@ through its `to_s`.
   `rfc8785`. For parse they are `on_load`, `decimal_class`,
   `object_class`, `array_class` and `create_additions`. An unknown option
   is an `ArgumentError` too, as in json.
-- **A Hash is walked as a copy of its pairs outside strict mode.** If a
-  `to_json` adds a key to the Hash being written, json raises Ruby's "can't
-  add a new key into hash during iteration". Here the pairs are copied
-  first and written as they were. An Array is read by index, its length
-  again at each step, as json reads it.
 - **What a `to_json` answers must be UTF-8.** json appends it unchecked.
 - **No conversion.** Options must be a Hash, and a `JSON::State` is not
   accepted. A layout option must be a String and a count an Integer.
@@ -97,35 +92,42 @@ on canada.json (Float digits), so that row is not like for like.
 
 | corpus | operation | json (i/s) | oj (i/s) | nupur (i/s) | nupur / json |
 | --- | --- | ---: | ---: | ---: | ---: |
-| activitypub | parse | 11624.2 | 9917.9 | 4739.5 | 0.41x |
-| activitypub | generate | 34056.6 | 28212.5 | 4130.0 | 0.12x |
-| activitypub | generate strict | 33652.5 | - | 4895.2 | 0.15x |
-| activitypub | pretty | 19626.1 | - | 3956.8 | 0.2x |
-| canada | parse | 290.9 | 27.4 | 84.6 | 0.29x |
-| canada | generate | 170.8 | 13.9 | 133.2 | 0.78x |
-| canada | generate strict | 170.7 | - | 133.6 | 0.78x |
-| canada | pretty | 89.0 | - | 82.2 | 0.92x |
-| citm_catalog | parse | 593.1 | 347.6 | 190.3 | 0.32x |
-| citm_catalog | generate | 1649.6 | 1207.9 | 286.9 | 0.17x |
-| citm_catalog | generate strict | 1640.7 | - | 428.4 | 0.26x |
-| citm_catalog | pretty | 670.3 | - | 235.6 | 0.35x |
-| ohai | parse | 11924.9 | 10575.3 | 5550.9 | 0.47x |
-| ohai | generate | 41873.9 | 35260.1 | 6942.1 | 0.17x |
-| ohai | generate strict | 41848.3 | - | 9098.2 | 0.22x |
-| ohai | pretty | 23512.9 | - | 6260.3 | 0.27x |
-| twitter | parse | 1188.4 | 779.9 | 362.6 | 0.31x |
-| twitter | generate | 3453.1 | 2697.2 | 452.0 | 0.13x |
-| twitter | generate strict | 3454.0 | - | 565.1 | 0.16x |
-| twitter | pretty | 1706.6 | - | 397.3 | 0.23x |
+| activitypub | parse | 11212.4 | 9595.6 | 5619.9 | 0.5x |
+| activitypub | generate | 32591.9 | 26451.7 | 15271.3 | 0.47x |
+| activitypub | generate strict | 33134.7 | - | 15055.8 | 0.45x |
+| activitypub | pretty | 17646.0 | - | 11635.4 | 0.66x |
+| canada | parse | 287.7 | 22.4 | 95.0 | 0.33x |
+| canada | generate | 164.2 | 13.9 | 126.0 | 0.77x |
+| canada | generate strict | 170.9 | - | 128.6 | 0.75x |
+| canada | pretty | 91.4 | - | 81.4 | 0.89x |
+| citm_catalog | parse | 553.7 | 326.0 | 234.8 | 0.42x |
+| citm_catalog | generate | 1605.0 | 1098.6 | 578.2 | 0.36x |
+| citm_catalog | generate strict | 1622.1 | - | 578.9 | 0.36x |
+| citm_catalog | pretty | 640.7 | - | 395.9 | 0.62x |
+| ohai | parse | 11895.9 | 10277.8 | 5955.1 | 0.5x |
+| ohai | generate | 40998.7 | 33606.3 | 18155.3 | 0.44x |
+| ohai | generate strict | 39417.1 | - | 18031.8 | 0.46x |
+| ohai | pretty | 22638.2 | - | 13447.5 | 0.59x |
+| twitter | parse | 1155.6 | 758.6 | 459.4 | 0.4x |
+| twitter | generate | 3382.8 | 2594.5 | 1318.5 | 0.39x |
+| twitter | generate strict | 3395.9 | - | 1330.3 | 0.39x |
+| twitter | pretty | 1697.2 | - | 958.3 | 0.56x |
 
-NupurJSON is 2 to 8 times slower than json. Sampling twitter.json shows
-where the time goes:
+NupurJSON is about 2 to 3 times slower than json (0.33x to 0.89x). The
+first version was 0.12x to 0.47x. The changes that closed most of the gap:
 
-- **generate:** escaping a string byte by byte (34%; json scans with a
-  table and SIMD), copying every String out and validating it as UTF-8
-  again (11%; Nupur never trusts the cached coderange), and copying each
-  Hash's pairs before the walk outside strict mode (14%).
-- **parse:** `rb_protect` around every call that allocates (21%; each
-  push, `[]=` and String is a protected call in Nupur), hashing each key
-  twice for the duplicate-key check (23%), and scanning strings and
-  whitespace byte by byte (18%).
+- **Escaping skips plain runs eight bytes at a time**, and a String is
+  copied straight into the output, moved aside only when it needs escaping.
+- **UTF-8 is checked only where a String is not all ASCII.** It is still
+  checked there: Nupur never trusts a String's cached coderange.
+- **A Hash is walked in place**, as json walks it, outside strict mode too.
+- **Parse builds Arrays and Hashes sixteen at a time** (Nupur's
+  `build::ary_from`, `ary_cat`, `hash_insert_pairs`): one protected call per
+  batch instead of one per element. A duplicate key is told by the Hash not
+  growing, so each key is hashed once.
+- **A flonum is made from its bits** (Nupur's `build::float`), with no call.
+
+What remains, by sampling: in parse, a protected call for every String and
+key, the copy and UTF-8 check of the source, and Ruby's interning of each
+key (json keeps a cache of its own in front of that). In generate on
+canada.json, the ported Grisu2 itself.

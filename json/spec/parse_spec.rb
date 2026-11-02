@@ -58,6 +58,26 @@ RSpec.describe "NupurJSON.parse" do
     same('{"a":1,"a":2}', allow_duplicate_key: true)
   end
 
+  it "fills long Arrays and Hashes across its batches of sixteen as json does" do
+    [0, 1, 15, 16, 17, 31, 32, 33, 100].each do |n|
+      same(JSON.generate(Array.new(n) { |i| [i, "s#{i}", i * 0.5] }))
+      same(JSON.generate(Array.new(n) { |i| ["k#{i}", { "v" => i }] }.to_h))
+    end
+  end
+
+  it "finds a duplicate key in any batch, and names it, as json does" do
+    keys = Array.new(40) { |i| "k#{i}" }
+    [[0, 1], [2, 17], [15, 16], [16, 33], [5, 39], [0, 39]].each do |a, b|
+      dup = keys.dup
+      dup[b] = dup[a]
+      src = "{" + dup.each_with_index.map { |k, i| "\"#{k}\":#{i}" }.join(",") + "}"
+      same(src)
+      same(src, allow_duplicate_key: true)
+      same("[1,#{src}]", symbolize_names: true)
+      expect { NupurJSON.parse(src) }.to raise_error(NupurJSON::ParserError, /duplicate key "k#{a}"/)
+    end
+  end
+
   it "counts nesting as json does" do
     %w[[[]] [{}] {"a":[]} [[[]]] {"a":{"b":1}} [1]].each { same(_1, max_nesting: 1) }
     same("[" * 100 + "]" * 100)

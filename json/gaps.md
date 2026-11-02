@@ -31,7 +31,21 @@ These are on Makiri's branch `nupur-json-prereqs`.
   `Cargo.toml`, or every allow warns. Nupur's README now says so, beside
   `large-error-threshold`.
 
+- **One protected call per element.** Nupur now builds an Array or a
+  Hash from many values in one call (`build::ary_from`, `ary_cat`,
+  `hash_insert_pairs`), and makes a flonum from its bits, as it already
+  made a Fixnum.
+- **No cheap encoding check.** `RString::reads_as_utf8_bytes` and
+  `is_binary` are now public: read from the String's flags, with no call.
+
 ## Open
+
+- **A String's coderange cannot be set.** Every String made from checked
+  UTF-8 is scanned again by Ruby when it is interned or hashed
+  (`coderange_scan`). A constructor that marks the String valid, for bytes
+  the caller has checked, would save that.
+- **No cache in front of key interning.** json keeps one; Nupur's
+  `interned_utf8` asks Ruby's fstring table each time.
 
 - **A Fixnum is told from a Bignum by `has_class`.** A Fixnum is an
   immediate, so it has no header and `has_class(class_integer())` is false

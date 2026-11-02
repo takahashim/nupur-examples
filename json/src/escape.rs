@@ -30,28 +30,92 @@ pub fn max_len(s: &[u8]) -> usize {
     s.len().saturating_mul(6)
 }
 
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+/// Whether some byte of the eight in `x` is below `n` (`n` <= 128): the
+/// classic SWAR test, exact as a yes or no.
+#[inline(always)]
+fn has_less(x: u64, n: u8) -> bool {
+    x.wrapping_sub(ONES.wrapping_mul(u64::from(n))) & !x & HIGHS != 0
+}
+
+/// Whether some byte of the eight in `x` is `b`.
+#[inline(always)]
+fn has_byte(x: u64, b: u8) -> bool {
+    has_less(x ^ ONES.wrapping_mul(u64::from(b)), 1)
+}
+
+/// Whether one of eight bytes may need escaping under `mode`: a control,
+/// `"` or `\` always; `/` and U+2028's lead byte under `script_safe`;
+/// anything past ASCII under `ascii_only`. A yes is checked byte by byte.
+#[inline(always)]
+fn chunk_needs(x: u64, mode: Mode) -> bool {
+    if has_less(x, 0x20) || has_byte(x, b'"') || has_byte(x, b'\\') {
+        return true;
+    }
+    if mode.ascii_only && x & HIGHS != 0 {
+        return true;
+    }
+    mode.script_safe && (has_byte(x, b'/') || has_byte(x, 0xe2))
+}
+
+/// Whether one byte may need escaping under `mode`, as [`chunk_needs`].
+#[inline(always)]
+fn byte_needs(b: u8, mode: Mode) -> bool {
+    b < 0x20
+        || b == b'"'
+        || b == b'\\'
+        || (mode.ascii_only && b >= 0x80)
+        || (mode.script_safe && (b == b'/' || b == 0xe2))
+}
+
+/// The first index from `i` whose byte may need escaping, or `s.len()`.
+#[inline]
+fn skip_plain(s: &[u8], mut i: usize, mode: Mode) -> usize {
+    while let Some(chunk) = s.get(i..i + 8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        if chunk_needs(u64::from_le_bytes(word), mode) {
+            break;
+        }
+        i += 8;
+    }
+    while let Some(&b) = s.get(i) {
+        if byte_needs(b, mode) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The first index of `s` whose byte may need escaping under `mode`, or
+/// `s.len()` when none does - the common case, a string written as it is.
+pub fn first_needing(s: &[u8], mode: Mode) -> usize {
+    skip_plain(s, 0, mode)
+}
+
 /// Append `s`, escaped, to `out`, whose room the caller reserved
-/// ([`max_len`]).
+/// ([`max_len`]). Runs that need no escaping - found eight bytes at a time
+/// - are copied whole.
 pub fn write(s: &[u8], mode: Mode, out: &mut Vec<u8>) {
-    let mut i = 0;
     let mut run = 0; // start of the bytes not yet copied
-    while i < s.len() {
-        let b = s[i];
+    let mut i = 0;
+    loop {
+        i = skip_plain(s, i, mode);
+        let Some(&b) = s.get(i) else { break };
         if b < 0x80 {
             let esc: Option<&[u8]> = match b {
                 b'"' => Some(b"\\\""),
                 b'\\' => Some(b"\\\\"),
-                b'/' if mode.script_safe => Some(b"\\/"),
+                b'/' => Some(b"\\/"),
                 0x08 => Some(b"\\b"),
                 0x0c => Some(b"\\f"),
                 b'\n' => Some(b"\\n"),
                 b'\r' => Some(b"\\r"),
                 b'\t' => Some(b"\\t"),
-                0..=0x1f => None,
-                _ => {
-                    i += 1;
-                    continue;
-                }
+                _ => None,
             };
             out.extend_from_slice(&s[run..i]);
             match esc {
@@ -85,7 +149,9 @@ pub fn write(s: &[u8], mode: Mode, out: &mut Vec<u8>) {
             run = i;
             continue;
         }
-        if mode.script_safe && len == 3 && b == 0xe2 && s.get(i + 1) == Some(&0x80) {
+        /* script_safe, and a 0xE2 lead byte: U+2028 or U+2029 is escaped,
+         * any other character starting with it is not. */
+        if s.get(i + 1) == Some(&0x80) {
             if let Some(&c) = s.get(i + 2) {
                 if c == 0xa8 || c == 0xa9 {
                     out.extend_from_slice(&s[run..i]);

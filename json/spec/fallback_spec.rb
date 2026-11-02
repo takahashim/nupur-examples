@@ -68,12 +68,20 @@ RSpec.describe "NupurJSON.generate outside strict mode" do
     expect(NupurJSON.generate([inner.new])).to eq('[{"inner":[1]}]')
   end
 
-  it "walks a Hash as it was when a to_json changes it, where json raises" do
+  it "meets a to_json that adds a key to the Hash being written as json does" do
     h = { "a" => nil }
     grow = Class.new { define_method(:to_json) { |*| h["b"] = 1; "0" } }
     h["a"] = grow.new
     expect { JSON.generate(h) }.to raise_error(RuntimeError, /during iteration/)
-    expect(NupurJSON.generate(h)).to eq('{"a":0}')
+    expect { NupurJSON.generate(h) }.to raise_error(RuntimeError, /during iteration/)
+  end
+
+  it "survives a to_json that deletes from or clears the Hash being written" do
+    h = { "a" => nil, "b" => 2, "c" => 3 }
+    h["a"] = Class.new { define_method(:to_json) { |*| h.delete("b"); h.clear; "0" } }.new
+    expect(NupurJSON.generate(h)).to eq(JSON.generate(h.merge("a" => nil, "b" => 2, "c" => 3).tap { |x|
+      x["a"] = Class.new { define_method(:to_json) { |*| x.delete("b"); x.clear; "0" } }.new
+    }))
   end
 
   it "reads an Array's length again at each step, as json does" do

@@ -119,12 +119,26 @@ impl<'a> Parser<'a> {
 
     /* ---- whitespace and comments ---- */
 
+    #[inline]
     fn skip_ws(&mut self) -> Result<(), Error> {
+        let s = self.s;
+        let mut i = self.pos;
         loop {
-            match self.peek() {
-                Some(b' ' | b'\t' | b'\n' | b'\r') => self.pos += 1,
-                Some(b'/') if self.opts.allow_comments => self.comment()?,
-                _ => return Ok(()),
+            /* A run of indentation, eight spaces at a time. */
+            while s.get(i..i + 8) == Some(b"        ") {
+                i += 8;
+            }
+            match s.get(i) {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => i += 1,
+                Some(b'/') if self.opts.allow_comments => {
+                    self.pos = i;
+                    self.comment()?;
+                    i = self.pos;
+                }
+                _ => {
+                    self.pos = i;
+                    return Ok(());
+                }
             }
         }
     }
@@ -239,17 +253,30 @@ impl<'a> Parser<'a> {
     fn array(&mut self, depth: u64) -> Result<Value, Error> {
         let ruby = self.ruby;
         self.pos += 1; // '['
-        let a = nupur::build::ary(ruby, 0)?;
         self.skip_ws()?;
         if self.peek() == Some(b']') {
             self.pos += 1;
+            let a = nupur::build::ary(ruby, 0)?;
             return self.finish(a.as_value());
         }
         self.check_depth(depth)?;
+        /* Elements are gathered on this frame, where the GC sees them, and
+         * go into the Array BATCH at a time: one protected call per batch
+         * rather than one per push. */
+        let mut buf = [ruby.qnil(); BATCH];
+        let mut n = 0;
+        let mut a: Option<nupur::rb::RArray> = None;
         loop {
             self.skip_ws()?;
             let v = self.value(depth)?;
-            nupur::build::push(a, v)?;
+            if let Some(slot) = buf.get_mut(n) {
+                *slot = v;
+            }
+            n += 1;
+            if n == BATCH {
+                a = Some(flush_array(ruby, a, &buf[..n])?);
+                n = 0;
+            }
             self.skip_ws()?;
             match self.peek() {
                 Some(b',') => {
@@ -258,13 +285,13 @@ impl<'a> Parser<'a> {
                         self.skip_ws()?;
                         if self.peek() == Some(b']') {
                             self.pos += 1;
-                            return self.finish(a.as_value());
+                            break;
                         }
                     }
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    return self.finish(a.as_value());
+                    break;
                 }
                 None => return Err(self.error_here("unexpected end of input")),
                 Some(_) => {
@@ -272,9 +299,38 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        let a = if n > 0 || a.is_none() {
+            flush_array(ruby, a, &buf[..n])?
+        } else {
+            a.ok_or_else(|| nupur::rb::error::internal_error("an Array not made"))?
+        };
+        self.finish(a.as_value())
     }
 
     fn object(&mut self, depth: u64) -> Result<Value, Error> {
+        let object_start = self.pos;
+        match self.object_body(depth, true) {
+            Err(Dup) => {
+                /* A duplicate key was in one of the batches. Read the object
+                 * again pair by pair, which finds the first one and words
+                 * the error with it; the text is the same, so it will. */
+                self.pos = object_start;
+                match self.object_body(depth, false) {
+                    Ok(v) => Ok(v),
+                    Err(Dup) => Err(nupur::rb::error::internal_error(
+                        "a duplicate key found once and not again",
+                    )),
+                    Err(Failed(e)) => Err(e),
+                }
+            }
+            Ok(v) => Ok(v),
+            Err(Failed(e)) => Err(e),
+        }
+    }
+
+    /// The object at the cursor, into a new Hash: BATCH pairs at a time
+    /// (`batched`), or one at a time, which names a duplicate key.
+    fn object_body(&mut self, depth: u64, batched: bool) -> Result<Value, ObjectError> {
         let ruby = self.ruby;
         let object_start = self.pos;
         self.pos += 1; // '{'
@@ -282,34 +338,49 @@ impl<'a> Parser<'a> {
         self.skip_ws()?;
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return self.finish(h.as_value());
+            return Ok(self.finish(h.as_value())?);
         }
         self.check_depth(depth)?;
+        let mut buf = [ruby.qnil(); 2 * BATCH];
+        let mut n = 0; // values in `buf`, two a pair
+        let mut expected = 0; // keys `h` holds once every pair so far is in
         loop {
             self.skip_ws()?;
             match self.peek() {
                 Some(b'"') => {}
-                None => return Err(self.error_here("unexpected end of input")),
-                Some(_) => return Err(self.error_with_rest("expected object key, got")),
+                None => return Err(self.error_here("unexpected end of input").into()),
+                Some(_) => return Err(self.error_with_rest("expected object key, got").into()),
             }
             self.string()?;
             let key = self.make_key()?;
             self.skip_ws()?;
             if self.peek() != Some(b':') {
-                return Err(self.error_here("expected ':' after object key"));
+                return Err(self.error_here("expected ':' after object key").into());
             }
             self.pos += 1;
             self.skip_ws()?;
             let v = self.value(depth)?;
-            if !self.opts.allow_duplicate_key && has_key(h, key)? {
-                let at = self.pos;
-                self.pos = object_start;
-                let name = key_name(key)?;
-                let e = self.error_here(&format!("duplicate key {name:?}"));
-                self.pos = at;
-                return Err(e);
+            expected += 1;
+            if batched {
+                if let Some(k) = buf.get_mut(n) {
+                    *k = key.value();
+                }
+                if let Some(slot) = buf.get_mut(n + 1) {
+                    *slot = v;
+                }
+                n += 2;
+                if n == 2 * BATCH {
+                    self.flush_object(h, &buf[..n], expected)?;
+                    n = 0;
+                }
+            } else {
+                nupur::build::aset(h, key.value(), v)?;
+                if !self.opts.allow_duplicate_key && h.len() != expected {
+                    self.pos = object_start;
+                    let name = key_name(key)?;
+                    return Err(self.error_here(&format!("duplicate key {name:?}")).into());
+                }
             }
-            nupur::build::aset(h, key.value(), v)?;
             self.skip_ws()?;
             match self.peek() {
                 Some(b',') => {
@@ -318,20 +389,36 @@ impl<'a> Parser<'a> {
                         self.skip_ws()?;
                         if self.peek() == Some(b'}') {
                             self.pos += 1;
-                            return self.finish(h.as_value());
+                            break;
                         }
                     }
                 }
                 Some(b'}') => {
                     self.pos += 1;
-                    return self.finish(h.as_value());
+                    break;
                 }
-                None => return Err(self.error_here("unexpected end of input")),
+                None => return Err(self.error_here("unexpected end of input").into()),
                 Some(_) => {
-                    return Err(self.error_with_rest("expected ',' or '}' after object value"))
+                    return Err(self
+                        .error_with_rest("expected ',' or '}' after object value")
+                        .into())
                 }
             }
         }
+        if batched && n > 0 {
+            self.flush_object(h, &buf[..n], expected)?;
+        }
+        Ok(self.finish(h.as_value())?)
+    }
+
+    /// `pairs` into `h`, which then holds `expected` keys unless one was a
+    /// duplicate - refused, unless `allow_duplicate_key`.
+    fn flush_object(&self, h: RHash, pairs: &[Value], expected: usize) -> Result<(), ObjectError> {
+        nupur::build::hash_insert_pairs(h, pairs)?;
+        if !self.opts.allow_duplicate_key && h.len() != expected {
+            return Err(Dup);
+        }
+        Ok(())
     }
 
     /// A container, frozen when `freeze` asks.
@@ -352,12 +439,7 @@ impl<'a> Parser<'a> {
         loop {
             /* A run with nothing to decode is copied in one step. */
             let run_start = self.pos;
-            while let Some(b) = self.peek() {
-                if b == b'"' || b == b'\\' || (b < 0x20 && !self.opts.allow_control_characters) {
-                    break;
-                }
-                self.pos += 1;
-            }
+            self.pos = plain_run(self.s, self.pos, !self.opts.allow_control_characters);
             let run = &self.s[run_start..self.pos];
             self.scratch
                 .try_reserve(run.len())
@@ -549,8 +631,92 @@ impl<'a> Parser<'a> {
                 })?;
             return Ok(nupur::build::float(ruby, d)?.as_value());
         }
+        /* Up to 18 digits always fit an i64: read here, with no String. */
+        let (neg, digits) = match text.split_first() {
+            Some((b'-', rest)) => (true, rest),
+            _ => (false, text),
+        };
+        if digits.len() <= 18 {
+            let mut n: i64 = 0;
+            for &d in digits {
+                n = n * 10 + i64::from(d - b'0');
+            }
+            return Ok(nupur::build::int(ruby, if neg { -n } else { n })?.as_value());
+        }
         Ok(nupur::build::int_from_decimal(ruby, text)?.as_value())
     }
+}
+
+/// How many elements, or pairs, go into an Array or a Hash in one call.
+const BATCH: usize = 16;
+
+/// Why an object was not read: an error, or a duplicate key found in a
+/// batch, whose name a second, pair-by-pair read finds.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Nupur's Error holds its message inline, so it is never boxed"
+)]
+enum ObjectError {
+    Dup,
+    Failed(Error),
+}
+use ObjectError::{Dup, Failed};
+
+impl From<Error> for ObjectError {
+    fn from(e: Error) -> ObjectError {
+        Failed(e)
+    }
+}
+
+/// `vals` appended to `a`, or made the Array when there is none yet.
+fn flush_array(
+    ruby: &Ruby,
+    a: Option<nupur::rb::RArray>,
+    vals: &[Value],
+) -> Result<nupur::rb::RArray, Error> {
+    match a {
+        None => nupur::build::ary_from(ruby, vals),
+        Some(a) => {
+            nupur::build::ary_cat(a, vals)?;
+            Ok(a)
+        }
+    }
+}
+
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+#[inline(always)]
+fn has_less(x: u64, n: u8) -> bool {
+    x.wrapping_sub(ONES.wrapping_mul(u64::from(n))) & !x & HIGHS != 0
+}
+
+#[inline(always)]
+fn has_byte(x: u64, b: u8) -> bool {
+    has_less(x ^ ONES.wrapping_mul(u64::from(b)), 1)
+}
+
+/// The first index from `i` in a string's body that ends a run of plain
+/// bytes - a `"`, a `\\`, or (with `controls`) a control character - or
+/// `s.len()`. Eight bytes at a time, then one.
+#[inline]
+fn plain_run(s: &[u8], mut i: usize, controls: bool) -> usize {
+    while let Some(chunk) = s.get(i..i + 8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        let x = u64::from_le_bytes(word);
+        if has_byte(x, b'"') || has_byte(x, b'\\') || (controls && has_less(x, 0x20)) {
+            break;
+        }
+        i += 8;
+    }
+    while let Some(&b) = s.get(i) {
+        if b == b'"' || b == b'\\' || (controls && b < 0x20) {
+            return i;
+        }
+        i += 1;
+    }
+    i
 }
 
 #[derive(Clone, Copy)]
@@ -566,13 +732,6 @@ impl Key {
             Key::Sym(s) => s.as_value(),
         }
     }
-}
-
-fn has_key(h: RHash, key: Key) -> Result<bool, Error> {
-    Ok(match key {
-        Key::Str(s) => h.get(s)?.is_some(),
-        Key::Sym(s) => h.get(s)?.is_some(),
-    })
 }
 
 fn key_name(key: Key) -> Result<String, Error> {

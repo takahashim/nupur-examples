@@ -64,6 +64,9 @@ pub struct Generator<'a> {
     ruby: &'a Ruby,
     opts: &'a Options,
     out: Vec<u8>,
+    /// A String's bytes, copied out to be checked and escaped; reused from
+    /// one String to the next.
+    scratch: Vec<u8>,
     depth: u64,
     stack_low: fn() -> bool,
 }
@@ -74,6 +77,7 @@ impl<'a> Generator<'a> {
             ruby,
             opts,
             out: Vec::new(),
+            scratch: Vec::new(),
             depth: opts.depth,
             stack_low: nupur::stack::stack_probe(ruby),
         }
@@ -327,13 +331,71 @@ impl<'a> Generator<'a> {
     /// it - UTF-8 and US-ASCII as they are, valid or refused; ASCII-8BIT
     /// only when every byte is ASCII; any other encoding transcoded to
     /// UTF-8, or refused when it cannot be.
+    ///
+    /// The common case (the encoding is one of those three, read from the
+    /// String's flags) copies the bytes into `scratch`, checks the copy and
+    /// escapes from it: one copy and no allocation once `scratch` has room.
     fn string(&mut self, s: RString) -> Result<(), Error> {
-        let text = utf8_text(self.ruby, s)?;
         let mode = Mode {
             script_safe: self.opts.script_safe,
             ascii_only: self.opts.ascii_only,
         };
-        let bytes = text.as_str().as_bytes();
+        if !s.reads_as_utf8_bytes() {
+            let text = utf8_text(self.ruby, s)?;
+            return self.escaped(text.as_str().as_bytes(), mode);
+        }
+        /* The bytes go straight into the output, between the quotes; they
+         * are checked there, and only a string that needs escaping is
+         * moved out to `scratch` and escaped back from it. */
+        let n = s.len();
+        self.out
+            .try_reserve(n.saturating_add(2))
+            .map_err(|_| no_memory())?;
+        self.out.push(b'"');
+        let start = self.out.len();
+        match s.append_to(0, &mut self.out) {
+            Ok(got) if got == n => {}
+            _ => {
+                return Err(nupur::rb::error::internal_error(
+                    "a String changed under a copy",
+                ))
+            }
+        }
+        let body = &self.out[start..];
+        if !body.is_ascii() {
+            if s.is_binary() {
+                let b = body.iter().find(|b| !b.is_ascii()).copied().unwrap_or(0);
+                return Err(generator_error(format_args!(
+                    "\"\\x{b:02X}\" from ASCII-8BIT to UTF-8"
+                )));
+            }
+            if core::str::from_utf8(body).is_err() {
+                return Err(generator_error(
+                    "source sequence is illegal/malformed utf-8",
+                ));
+            }
+        }
+        let first = escape::first_needing(body, mode);
+        if first < body.len() {
+            self.scratch.clear();
+            let rest = &self.out[start + first..];
+            self.scratch
+                .try_reserve(rest.len())
+                .map_err(|_| no_memory())?;
+            self.scratch.extend_from_slice(rest);
+            self.out.truncate(start + first);
+            let need = escape::max_len(&self.scratch).saturating_add(1);
+            self.out.try_reserve(need).map_err(|_| no_memory())?;
+            escape::write(&self.scratch, mode, &mut self.out);
+        } else {
+            self.room(1)?;
+        }
+        self.out.push(b'"');
+        Ok(())
+    }
+
+    /// `bytes`, UTF-8, as a JSON string.
+    fn escaped(&mut self, bytes: &[u8], mode: Mode) -> Result<(), Error> {
         self.room(escape::max_len(bytes).saturating_add(2))?;
         self.out.push(b'"');
         escape::write(bytes, mode, &mut self.out);
@@ -387,22 +449,11 @@ impl<'a> Generator<'a> {
         self.put(b"{")?;
         let mut first = true;
         let mut kinds = KeyKinds::default();
-        /* Strict mode runs no Ruby, so the Hash is walked in place. A
-         * `to_json` may change the Hash under the walk, which the json gem
-         * meets with Ruby's "can't add a new key into hash during
-         * iteration"; here its pairs are copied first and walked as they
-         * were. */
-        let walk = |h: RHash,
-                    ruby: &Ruby,
-                    strict: bool,
-                    f: &mut dyn FnMut(Value, Value) -> Result<(), Error>| {
-            if strict {
-                nupur::hash::hash_foreach(h, f)
-            } else {
-                nupur::hash::each_pair(ruby, h, f)
-            }
-        };
-        walk(h, self.ruby, opts.strict, &mut |k, v| {
+        /* Walked in place, as the json gem walks it, in either mode: this is
+         * `rb_hash_foreach`, the walk `Hash#each` is, so Ruby code a `to_json`
+         * runs inside it is guarded as a block's is - adding a key raises
+         * Ruby's "can't add a new key into hash during iteration". */
+        nupur::hash::hash_foreach(h, |k, v| {
             if !first {
                 self.put(b",")?;
             }
@@ -412,7 +463,7 @@ impl<'a> Generator<'a> {
             }
             self.put_indent(depth)?;
             let key = self.key(k, &mut kinds)?;
-            self.string_text(key.as_str().as_bytes())?;
+            self.string(key)?;
             if !opts.space_before.is_empty() {
                 self.put(&opts.space_before)?;
             }
@@ -433,34 +484,32 @@ impl<'a> Generator<'a> {
         self.put(b"}")
     }
 
-    /// A key's text. A String's - a subclass's read as its bytes, where the
-    /// json gem calls its `to_s` (strict mode runs no Ruby) - or a Symbol's
-    /// name; any other key is refused in strict mode, as the json gem
+    /// A key's String. A String's own - a subclass's read as its bytes in
+    /// strict mode, where the json gem calls its `to_s` (strict mode runs no
+    /// Ruby), and its `to_s` otherwise - or a Symbol's name; any other key
+    /// is its `to_s` outside strict mode and refused in it, as the json gem
     /// refuses it.
-    fn key(&mut self, k: Value, kinds: &mut KeyKinds) -> Result<nupur::utf8_copy::Utf8Copy, Error> {
+    fn key(&mut self, k: Value, kinds: &mut KeyKinds) -> Result<RString, Error> {
         let ruby = self.ruby;
-        let (text, is_sym) = if let Some(s) = RString::from_value(k) {
+        if let Some(s) = RString::from_value(k) {
+            kinds.note(false);
             if !self.opts.strict && !k.has_class(ruby.class_string()) {
-                /* A String subclass's key is its `to_s`, as the json gem
-                 * reads one outside strict mode. */
-                let s = self.call_to_s(k)?;
-                (utf8_text(ruby, s)?, false)
-            } else {
-                (utf8_text(ruby, s)?, false)
+                return self.call_to_s(k);
             }
-        } else if let Some(sym) = Symbol::from_value(k) {
-            (utf8_text(ruby, sym.name()?)?, true)
-        } else if !self.opts.strict {
-            let s = self.call_to_s(k)?;
-            (utf8_text(ruby, s)?, false)
-        } else {
-            return Err(generator_error(format_args!(
-                "{} not allowed as object key in JSON",
-                nupur::describe::ClassName(k)
-            )));
-        };
-        kinds.note(is_sym);
-        Ok(text)
+            return Ok(s);
+        }
+        if let Some(sym) = Symbol::from_value(k) {
+            kinds.note(true);
+            return sym.name();
+        }
+        if !self.opts.strict {
+            kinds.note(false);
+            return self.call_to_s(k);
+        }
+        Err(generator_error(format_args!(
+            "{} not allowed as object key in JSON",
+            nupur::describe::ClassName(k)
+        )))
     }
 
     /// A Hash with both String and Symbol keys, walked again for its keys'
@@ -493,18 +542,6 @@ impl<'a> Generator<'a> {
                 }
             }
         }
-        Ok(())
-    }
-
-    fn string_text(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let mode = Mode {
-            script_safe: self.opts.script_safe,
-            ascii_only: self.opts.ascii_only,
-        };
-        self.room(escape::max_len(bytes).saturating_add(2))?;
-        self.out.push(b'"');
-        escape::write(bytes, mode, &mut self.out);
-        self.out.push(b'"');
         Ok(())
     }
 }
