@@ -166,6 +166,26 @@ RSpec.describe "NupurJSON.load" do
     expect { NupurJSON.load("[\"\xFF\"]") }.to raise_error(NupurJSON::ParserError)
   end
 
+  it "refuses an unknown keyword" do
+    expect { NupurJSON.load("[1]", gv1: false) }.to raise_error(ArgumentError, "unknown keyword: :gv1")
+  end
+
+  it "stops a long load or to_json with the GVL released when a Timeout interrupts it" do
+    require "timeout"
+    big = "[" + Array.new(4_000_000) { |i| i }.join(",") + "]"
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    NupurJSON.load(big, gvl: false)
+    whole = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    expect { Timeout.timeout(whole / 20) { NupurJSON.load(big, gvl: false) } }.to raise_error(Timeout::Error)
+    expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0).to be < whole * 0.8
+    # Spaced, so to_json writes it (with the GVL released) rather than
+    # copying canonical text.
+    d = NupurJSON.load(big.gsub(",", ", "))
+    expect { Timeout.timeout(0.0005) { 20.times { d.to_json } } }.to raise_error(Timeout::Error)
+    expect(d.to_json).to eq(big)
+  end
+
   it "parses with or without the GVL, to the same tape" do
     text = JSON.generate(Array.new(20_000) { |i| { "i" => i, "s" => "v#{i}" } })
     expect(NupurJSON.load(text, gvl: false).to_ruby).to eq(NupurJSON.load(text, gvl: true).to_ruby)

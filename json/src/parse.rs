@@ -648,7 +648,8 @@ impl<'a> Parser<'a> {
         let s = if self.opts.freeze {
             nupur::string::interned_utf8(ruby, bytes)?
         } else {
-            nupur::string::utf8_str(ruby, bytes)?
+            /* The source is UTF-8, and an escape decodes to UTF-8. */
+            nupur::string::utf8_str_trusting(ruby, bytes)?
         };
         Ok(s.as_value())
     }

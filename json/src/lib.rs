@@ -187,7 +187,9 @@ fn run_generate(ruby: &Ruby, args: &[Value], pretty: bool) -> Result<Value, Erro
     let mut g = generate::Generator::new(ruby, &opts, out);
     g.value(a.required(0))?;
     let mut out = g.finish();
-    let s = nupur::string::utf8_str(ruby, &out)?;
+    /* The generator writes UTF-8: its strings checked or transcoded, a
+     * `to_json`'s answer checked. */
+    let s = nupur::string::utf8_str_trusting(ruby, &out)?;
     if out.capacity() <= KEEP {
         out.clear();
         OUT.with(|cell| cell.set(out));

@@ -292,7 +292,8 @@ impl<'a> Generator<'a> {
             ("object_nl", &opts.object_nl),
             ("array_nl", &opts.array_nl),
         ] {
-            let s = nupur::string::utf8_str(ruby, bytes)?;
+            /* Each option was read as checked UTF-8 text. */
+            let s = nupur::string::utf8_str_trusting(ruby, bytes)?;
             nupur::build::aset(h, nupur::build::symbol(ruby, name)?, s)?;
         }
         for (name, n) in [("max_nesting", opts.max_nesting), ("depth", self.depth)] {

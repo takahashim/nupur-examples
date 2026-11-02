@@ -26,6 +26,12 @@ These are on Makiri's branch `nupur-json-prereqs`.
 - **No test for a constant.** `Module::const_defined` tells whether
   `JSON::State` exists without loading anything, and `Ruby::class_object`
   is the root to ask.
+- **No way to refuse an unknown keyword.** Nupur now has `Kwargs::only`;
+  `load` refuses a misspelt `gvl:`.
+- **A GVL-released body could not be stopped.** Nupur now has
+  `gvl::without_gvl_cancellable`: a large `load` asks its `Cancel` every
+  4,096 elements, and `to_json`'s writers every 65,536 entries, so a
+  `Timeout` or `Thread#kill` stops them part-way.
 - **`cfg_attr(dylint_lib = ...)` needs a check-cfg entry.** An extension
   that allows Nupur's lints must register `dylint_lib` in its
   `Cargo.toml`, or every allow warns. Nupur's README now says so, beside
@@ -40,10 +46,12 @@ These are on Makiri's branch `nupur-json-prereqs`.
 
 ## Open
 
-- **A String's coderange cannot be set.** Every String made from checked
-  UTF-8 is scanned again by Ruby when it is interned or hashed
-  (`coderange_scan`). A constructor that marks the String valid, for bytes
-  the caller has checked, would save that.
+- **Text held UTF-8 by an invariant, not as a `&str`.** Nupur's
+  `utf8_str` now takes a `&str` and marks the String valid, so Ruby never
+  rescans it. This extension's text is a tape's bytes, UTF-8 by the tape's
+  own invariant: making a `&str` of them means validating them again (a
+  cost on every String) or `unsafe`, so it uses `utf8_str_trusting` and
+  Ruby scans when it needs to.
 - **No cache in front of key interning.** json keeps one; Nupur's
   `interned_utf8` asks Ruby's fstring table each time.
 

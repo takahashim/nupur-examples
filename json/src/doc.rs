@@ -38,7 +38,9 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let source = nupur::args::string_arg(a.required(0))?;
     /* `gvl:` true keeps the GVL, false releases it; by default a source
      * of RELEASE_AT bytes or more is parsed with it released. */
-    let gvl = nupur::args::Kwargs::from_scan(a.keywords()).value(ruby, "gvl")?;
+    let kw = nupur::args::Kwargs::from_scan(a.keywords());
+    kw.only(&["gvl"])?;
+    let gvl = kw.value(ruby, "gvl")?;
     if !source.reads_as_utf8_bytes() || !source.ruby_knows_utf8()? {
         return Err(parser_error("load takes a valid UTF-8 String"));
     }
@@ -62,10 +64,12 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
                 reason = "tape.rs names nothing of Nupur's but bytes::find, which is Ruby-free, and the stack probe, which Nupur hands out for GVL-released bodies"
             )
         )]
-        let parsed = nupur::gvl::without_gvl(ruby, move || crate::tape::parse(copy, probe))?;
+        let parsed = nupur::gvl::without_gvl_cancellable(ruby, move |cancel| {
+            crate::tape::parse(copy, probe, Some(cancel))
+        })?;
         parsed
     } else {
-        crate::tape::parse(copy, probe)
+        crate::tape::parse(copy, probe, None)
     }
     .map_err(crate::errors::tape_error)?;
     wrap_tape(ruby, tape)
@@ -347,7 +351,9 @@ pub fn raw_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (start, stop) = given.ok_or_else(|| {
         crate::errors::json_error("raw_json: an edit changed this place, so no source text is it")
     })?;
-    Ok(nupur::string::utf8_str(ruby, tape.source_text(start, stop))?.as_value())
+    /* The source is UTF-8 (checked at load, or written by the generator),
+     * and a span runs bracket to bracket, so its text is too. */
+    Ok(nupur::string::utf8_str_trusting(ruby, tape.source_text(start, stop))?.as_value())
 }
 
 /// `#to_json`: this place as compact JSON, written from the tape with no
@@ -362,13 +368,15 @@ pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
         .and_then(|e| tape.span(e))
         .filter(|sp| sp.canonical())
     {
-        return Ok(
-            nupur::string::utf8_str(ruby, tape.source_text(sp.start(), sp.stop()))?.as_value(),
-        );
+        return Ok(nupur::string::utf8_str_trusting(
+            ruby,
+            tape.source_text(sp.start(), sp.stop()),
+        )?
+        .as_value());
     }
     let size = skip(tape, at) - at;
     let parts = if size < PARALLEL_ENTRIES {
-        write_parts(tape, at, 1)
+        write_parts(tape, at, 1, None)
     } else {
         /* The tape is plain data, immutable, in an allocation of its own
          * that compaction does not move, and `doc` keeps its object alive
@@ -385,8 +393,20 @@ pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
                 reason = "write_parts reads the tape and writes bytes: escape.rs, fpconv.rs and itoa name nothing of Ruby's"
             )
         )]
-        let written = nupur::gvl::without_gvl(ruby, move || write_parts(tape, at, threads))?;
-        written
+        let written = nupur::gvl::without_gvl_cancellable(ruby, move |cancel| {
+            (write_parts(tape, at, threads, Some(cancel)), cancel.requested())
+        })?;
+        /* Stopped, with Ruby then raising nothing (a trap handler that
+         * returned): no text, and not for want of memory. */
+        match written {
+            (Err(()), true) => {
+                return Err(nupur::rb::error::Error::new(
+                    nupur::rb::Builtin::RuntimeError,
+                    "to_json was interrupted",
+                ))
+            }
+            (parts, _) => parts,
+        }
     }
     .map_err(|()| no_memory())?;
     let total = parts.iter().map(Vec::len).sum();
@@ -395,6 +415,9 @@ pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
             .as_value(),
     )
 }
+
+/// How many entries the writer passes between two asks of the `Cancel`.
+const CANCEL_EVERY: usize = 64 * 1024;
 
 /// A subtree of this many entries is written with the GVL released, by
 /// several threads: below it, a thread costs more than it saves.
@@ -405,12 +428,17 @@ const MAX_THREADS: usize = 8;
 /// or - given `threads` > 1 and a container to split - the text before the
 /// split, its children in `threads` runs written at once, and the text
 /// after it.
-fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, ()> {
+fn write_parts(
+    tape: &Tape,
+    at: usize,
+    threads: usize,
+    cancel: Option<&nupur::gvl::Cancel>,
+) -> Result<Vec<Vec<u8>>, ()> {
     let one = |at| -> Result<Vec<Vec<u8>>, ()> {
         let mut out = Vec::new();
         out.try_reserve(tape.source().len().min(1 << 20))
             .map_err(|_| ())?;
-        write_json(tape, at, &mut out)?;
+        write_json(tape, at, &mut out, cancel)?;
         Ok(vec![out])
     };
     if threads < 2 {
@@ -426,7 +454,7 @@ fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, (
         at: split,
         after: false,
     };
-    write_holed(tape, at, &mut prefix, &mut suffix, &mut hole)?;
+    write_holed(tape, at, &mut prefix, &mut suffix, &mut hole, cancel)?;
     /* The children in runs of about equal entries. */
     let (children, object) = children_of(tape, split)?;
     let total: usize = skip(tape, split) - split - 1;
@@ -451,11 +479,11 @@ fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, (
                 out.try_reserve(1).map_err(|_| ())?;
                 out.push(b',');
             }
-            let next = write_json(tape, start, &mut out)?;
+            let next = write_json(tape, start, &mut out, cancel)?;
             if object {
                 out.try_reserve(1).map_err(|_| ())?;
                 out.push(b':');
-                write_json(tape, next, &mut out)?;
+                write_json(tape, next, &mut out, cancel)?;
             }
         }
         Ok(out)
@@ -560,6 +588,7 @@ fn write_holed(
     prefix: &mut Vec<u8>,
     suffix: &mut Vec<u8>,
     hole: &mut Hole,
+    cancel: Option<&nupur::gvl::Cancel>,
 ) -> Result<usize, ()> {
     let Some(&e) = tape.entries().get(i) else {
         return Err(());
@@ -569,7 +598,7 @@ fn write_holed(
         Entry::Object { len, end, .. } => (len, end, b'{', b'}', true),
         _ => {
             let out = if hole.after { suffix } else { prefix };
-            return write_json(tape, i, out);
+            return write_json(tape, i, out, cancel);
         }
     };
     let push = |out: &mut Vec<u8>, b: u8| -> Result<(), ()> {
@@ -609,10 +638,10 @@ fn write_holed(
             } else {
                 &mut *prefix
             };
-            k = write_json(tape, k, out)?;
+            k = write_json(tape, k, out, cancel)?;
             push(out, b':')?;
         }
-        k = write_holed(tape, k, prefix, suffix, hole)?;
+        k = write_holed(tape, k, prefix, suffix, hole, cancel)?;
     }
     push(
         if hole.after {
@@ -629,7 +658,12 @@ fn write_holed(
 /// down the tape in order, its open containers on a heap stack rather than
 /// the native one: the tape nests 10,000 deep, and this runs on threads of
 /// its own as well as on Ruby's, whatever stack that has.
-fn write_json(tape: &Tape, i: usize, out: &mut Vec<u8>) -> Result<usize, ()> {
+fn write_json(
+    tape: &Tape,
+    i: usize,
+    out: &mut Vec<u8>,
+    cancel: Option<&nupur::gvl::Cancel>,
+) -> Result<usize, ()> {
     /// An open container: its children still to write (an object's count
     /// keys and values apart), whether it is an object, and how many of
     /// them are written.
@@ -646,6 +680,13 @@ fn write_json(tape: &Tape, i: usize, out: &mut Vec<u8>) -> Result<usize, ()> {
     let mut open: Vec<Open> = Vec::new();
     let mut k = i;
     loop {
+        /* Ruby's request for the thread back, asked every so many entries:
+         * a stop is an `Err` as a failed reservation is, and `to_json`
+         * tells them apart by asking the `Cancel` itself. */
+        if (k - i).is_multiple_of(CANCEL_EVERY) && cancel.is_some_and(nupur::gvl::Cancel::requested)
+        {
+            return Err(());
+        }
         /* The separator before this child of the container open above. */
         if let Some(top) = open.last_mut() {
             if top.written > 0 {
@@ -814,7 +855,8 @@ impl<'a> Build<'a> {
                 i + 1,
             ),
             Entry::Str { .. } | Entry::Esc { .. } => (
-                nupur::string::utf8_str(ruby, self.tape.text(&e))?.as_value(),
+                /* A tape holds UTF-8 text alone (tape.rs). */
+                nupur::string::utf8_str_trusting(ruby, self.tape.text(&e))?.as_value(),
                 i + 1,
             ),
             Entry::Array { len, end, .. } => (self.array(i + 1, len as usize)?, end as usize),

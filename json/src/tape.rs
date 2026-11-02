@@ -315,6 +315,7 @@ impl Record {
             spans: core::mem::take(&mut self.spans),
             clean: true,
             stack_low,
+            cancel: None,
         };
         b.ws();
         let parsed = b.value(0);
@@ -503,15 +504,26 @@ struct Builder<'a> {
     /// Whether the container being read is canonical so far.
     clean: bool,
     stack_low: fn() -> bool,
+    /// Asked every [`CANCEL_EVERY`] elements, when the parse runs with the
+    /// GVL released: Ruby's request for the thread back stops it.
+    cancel: Option<&'a nupur::gvl::Cancel>,
 }
 
+/// How many elements of an array or object pass between two asks of the
+/// `Cancel`: one atomic load each time, a few microseconds of parsing.
+const CANCEL_EVERY: u32 = 4096;
+
 /// Parse `source` (valid UTF-8, checked by the caller) into a tape, which
-/// keeps it.
-pub fn parse(source: Vec<u8>, stack_low: fn() -> bool) -> Result<Tape, ParseError> {
+/// keeps it; with `cancel`, stopped part-way when Ruby asks.
+pub fn parse(
+    source: Vec<u8>,
+    stack_low: fn() -> bool,
+    cancel: Option<&nupur::gvl::Cancel>,
+) -> Result<Tape, ParseError> {
     if u32::try_from(source.len()).is_err() {
         return Err(ParseError("source too long"));
     }
-    let b = build(&source, stack_low)?;
+    let b = build(&source, stack_low, cancel)?;
     Ok(Tape {
         entries: b.entries,
         source: std::sync::Arc::new(source),
@@ -544,7 +556,11 @@ fn off(i: usize) -> u32 {
     i as u32
 }
 
-fn build(s: &[u8], stack_low: fn() -> bool) -> Result<Built, ParseError> {
+fn build(
+    s: &[u8],
+    stack_low: fn() -> bool,
+    cancel: Option<&nupur::gvl::Cancel>,
+) -> Result<Built, ParseError> {
     let mut b = Builder {
         s,
         pos: 0,
@@ -553,6 +569,7 @@ fn build(s: &[u8], stack_low: fn() -> bool) -> Result<Built, ParseError> {
         spans: Vec::new(),
         clean: true,
         stack_low,
+        cancel,
     };
     /* A guess from the size, so most documents never regrow. */
     b.entries
@@ -670,6 +687,18 @@ impl Builder<'_> {
         self.push(e).map(|_| ())
     }
 
+    /// Stops the parse when Ruby has asked for the thread back, every
+    /// [`CANCEL_EVERY`] elements.
+    #[inline(always)]
+    fn ask_cancel(&self, len: u32) -> Result<(), ParseError> {
+        if len.is_multiple_of(CANCEL_EVERY)
+            && self.cancel.is_some_and(nupur::gvl::Cancel::requested)
+        {
+            return Err(ParseError("parse interrupted"));
+        }
+        Ok(())
+    }
+
     fn enter(&self, depth: u32) -> Result<(), ParseError> {
         if depth > MAX_DEPTH || (depth.is_multiple_of(8) && (self.stack_low)()) {
             return Err(ParseError("nesting too deep"));
@@ -695,6 +724,7 @@ impl Builder<'_> {
                 self.ws();
                 self.value(depth)?;
                 len += 1;
+                self.ask_cancel(len)?;
                 self.ws();
                 match self.peek() {
                     Some(b',') => self.pos += 1,
@@ -741,6 +771,7 @@ impl Builder<'_> {
                 self.ws();
                 self.value(depth)?;
                 len += 1;
+                self.ask_cancel(len)?;
                 self.ws();
                 match self.peek() {
                     Some(b',') => self.pos += 1,
@@ -1008,7 +1039,9 @@ mod tests {
 
     /// Each container's text and whether it is canonical, in tape order.
     fn spans(text: &str) -> Vec<(String, bool)> {
-        let tape = parse(text.as_bytes().to_vec(), || false).ok().unwrap();
+        let tape = parse(text.as_bytes().to_vec(), || false, None)
+            .ok()
+            .unwrap();
         tape.entries
             .iter()
             .filter_map(|e| tape.span(e))
@@ -1050,7 +1083,7 @@ mod tests {
             spans("[-1,0,12345678901234567890]"),
             [c("[-1,0,12345678901234567890]", true)]
         );
-        let tape = parse(b" \n [1] \t".to_vec(), || false).ok().unwrap();
+        let tape = parse(b" \n [1] \t".to_vec(), || false, None).ok().unwrap();
         assert_eq!(tape.root, Some((3, 6)));
         assert!(matches!(tape.entries[0], Entry::Array { span: 0, .. }));
     }
