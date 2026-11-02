@@ -18,28 +18,57 @@ pub enum Entry {
     False,
     Int(i64),
     Float(f64),
-    /// An integer past an `i64`: its decimal digits in `strings`.
-    Big { off: u32, len: u32 },
-    /// A string's decoded bytes in `strings`, valid UTF-8.
-    Str { off: u32, len: u32 },
-    Array { len: u32, end: u32 },
-    Object { len: u32, end: u32 },
+    /// An integer past an `i64`: its decimal digits, in the source.
+    Big {
+        off: u32,
+        len: u32,
+    },
+    /// A string with no escape: its bytes, in the source (valid UTF-8).
+    Str {
+        off: u32,
+        len: u32,
+    },
+    /// A string with an escape: its decoded bytes, in `strings`.
+    Esc {
+        off: u32,
+        len: u32,
+    },
+    Array {
+        len: u32,
+        end: u32,
+    },
+    Object {
+        len: u32,
+        end: u32,
+    },
 }
 
 pub struct Tape {
     pub entries: Vec<Entry>,
+    /// The text parsed, owned: a string with no escape points into it.
+    pub source: Vec<u8>,
+    /// The decoded bytes of the strings that held an escape.
     pub strings: Vec<u8>,
 }
 
 impl Tape {
-    pub fn bytes(&self, off: u32, len: u32) -> &[u8] {
+    /// The bytes a string (or a Bignum's digits) entry stands for.
+    #[inline]
+    pub fn text(&self, e: &Entry) -> &[u8] {
+        let (buf, off, len) = match *e {
+            Entry::Str { off, len } | Entry::Big { off, len } => (&self.source, off, len),
+            Entry::Esc { off, len } => (&self.strings, off, len),
+            _ => return &[],
+        };
         let (o, l) = (off as usize, len as usize);
-        self.strings.get(o..o + l).unwrap_or_default()
+        buf.get(o..o + l).unwrap_or_default()
     }
 
     /// Bytes the tape holds, for the GC's accounting.
     pub fn heap_size(&self) -> usize {
-        self.entries.capacity() * core::mem::size_of::<Entry>() + self.strings.capacity()
+        self.entries.capacity() * core::mem::size_of::<Entry>()
+            + self.source.capacity()
+            + self.strings.capacity()
     }
 }
 
@@ -52,29 +81,33 @@ const STRING_END: nupur::bytes::ByteSet = nupur::bytes::ByteSet::new(0x20, b"\"\
 struct Builder<'a> {
     s: &'a [u8],
     pos: usize,
-    tape: Tape,
+    entries: Vec<Entry>,
+    strings: Vec<u8>,
     stack_low: fn() -> bool,
 }
 
-/// Parse `s` (valid UTF-8, checked by the caller) into a tape.
-pub fn parse(s: &[u8], stack_low: fn() -> bool) -> Result<Tape, ParseError> {
+/// Parse `source` (valid UTF-8, checked by the caller) into a tape, which
+/// keeps it.
+pub fn parse(source: Vec<u8>, stack_low: fn() -> bool) -> Result<Tape, ParseError> {
+    let (entries, strings) = build(&source, stack_low)?;
+    Ok(Tape {
+        entries,
+        source,
+        strings,
+    })
+}
+
+fn build(s: &[u8], stack_low: fn() -> bool) -> Result<(Vec<Entry>, Vec<u8>), ParseError> {
     let mut b = Builder {
         s,
         pos: 0,
-        tape: Tape {
-            entries: Vec::new(),
-            strings: Vec::new(),
-        },
+        entries: Vec::new(),
+        strings: Vec::new(),
         stack_low,
     };
     /* A guess from the size, so most documents never regrow. */
-    b.tape
-        .entries
+    b.entries
         .try_reserve(s.len() / 6 + 16)
-        .map_err(|_| ParseError("out of memory"))?;
-    b.tape
-        .strings
-        .try_reserve(s.len() / 2 + 16)
         .map_err(|_| ParseError("out of memory"))?;
     b.ws();
     b.value(0)?;
@@ -82,7 +115,7 @@ pub fn parse(s: &[u8], stack_low: fn() -> bool) -> Result<Tape, ParseError> {
     if b.pos != s.len() {
         return Err(ParseError("unexpected token at end of stream"));
     }
-    Ok(b.tape)
+    Ok((b.entries, b.strings))
 }
 
 impl Builder<'_> {
@@ -119,12 +152,11 @@ impl Builder<'_> {
     }
 
     fn push(&mut self, e: Entry) -> Result<usize, ParseError> {
-        self.tape
-            .entries
+        self.entries
             .try_reserve(1)
             .map_err(|_| ParseError("out of memory"))?;
-        self.tape.entries.push(e);
-        Ok(self.tape.entries.len() - 1)
+        self.entries.push(e);
+        Ok(self.entries.len() - 1)
     }
 
     fn value(&mut self, depth: u32) -> Result<(), ParseError> {
@@ -132,8 +164,8 @@ impl Builder<'_> {
             Some(b'{') => self.object(depth + 1),
             Some(b'[') => self.array(depth + 1),
             Some(b'"') => {
-                let (off, len) = self.string()?;
-                self.push(Entry::Str { off, len }).map(|_| ())
+                let e = self.string()?;
+                self.push(e).map(|_| ())
             }
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(b't') => self.word(b"true", Entry::True),
@@ -153,7 +185,7 @@ impl Builder<'_> {
     }
 
     fn enter(&self, depth: u32) -> Result<(), ParseError> {
-        if depth > MAX_DEPTH || (depth % 8 == 0 && (self.stack_low)()) {
+        if depth > MAX_DEPTH || (depth.is_multiple_of(8) && (self.stack_low)()) {
             return Err(ParseError("nesting too deep"));
         }
         Ok(())
@@ -183,8 +215,8 @@ impl Builder<'_> {
                 }
             }
         }
-        let end = self.tape.entries.len() as u32;
-        self.tape.entries[at] = Entry::Array { len, end };
+        let end = self.entries.len() as u32;
+        self.entries[at] = Entry::Array { len, end };
         Ok(())
     }
 
@@ -202,8 +234,8 @@ impl Builder<'_> {
                 if self.peek() != Some(b'"') {
                     return Err(ParseError("expected object key"));
                 }
-                let (off, l) = self.string()?;
-                self.push(Entry::Str { off, len: l })?;
+                let e = self.string()?;
+                self.push(e)?;
                 self.ws();
                 if self.peek() != Some(b':') {
                     return Err(ParseError("expected ':'"));
@@ -223,18 +255,27 @@ impl Builder<'_> {
                 }
             }
         }
-        let end = self.tape.entries.len() as u32;
-        self.tape.entries[at] = Entry::Object { len, end };
+        let end = self.entries.len() as u32;
+        self.entries[at] = Entry::Object { len, end };
         Ok(())
     }
 
-    /// The string at the cursor, decoded onto the end of `strings`.
-    fn string(&mut self) -> Result<(u32, u32), ParseError> {
-        self.pos += 1;
-        let out = &mut self.tape.strings;
-        let off = out.len();
+    /// The string at the cursor: in place in the source when it holds no
+    /// escape, else decoded onto the end of `strings`.
+    fn string(&mut self) -> Result<Entry, ParseError> {
         let s = self.s;
-        let mut i = self.pos;
+        let start = self.pos + 1;
+        let run_end = nupur::bytes::find(s, start, &STRING_END);
+        if s.get(run_end) == Some(&b'"') {
+            self.pos = run_end + 1;
+            return Ok(Entry::Str {
+                off: start as u32,
+                len: (run_end - start) as u32,
+            });
+        }
+        let out = &mut self.strings;
+        let off = out.len();
+        let mut i = start;
         loop {
             let run_end = nupur::bytes::find(s, i, &STRING_END);
             let run = s.get(i..run_end).unwrap_or_default();
@@ -275,8 +316,10 @@ impl Builder<'_> {
             }
         }
         self.pos = i;
-        let len = out.len() - off;
-        Ok((off as u32, len as u32))
+        Ok(Entry::Esc {
+            off: off as u32,
+            len: (out.len() - off) as u32,
+        })
     }
 
     fn number(&mut self) -> Result<(), ParseError> {
@@ -288,17 +331,7 @@ impl Builder<'_> {
             i += 1;
         }
         let mut mantissa: u64 = 0;
-        let digits = |i: &mut usize, acc: &mut u64| {
-            let from = *i;
-            while let Some(&d) = s.get(*i) {
-                if !d.is_ascii_digit() {
-                    break;
-                }
-                *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
-                *i += 1;
-            }
-            *i - from
-        };
+        let digits = |i: &mut usize, acc: &mut u64| digits_swar(s, i, acc);
         let int_start = i;
         let mut nd = digits(&mut i, &mut mantissa);
         if nd == 0 || (nd > 1 && s.get(int_start) == Some(&b'0')) {
@@ -330,7 +363,11 @@ impl Builder<'_> {
                 return Err(ParseError("invalid number"));
             }
             exponent = if n >= 20 || abs > i64::MAX as u64 {
-                if neg_e { i64::from(i32::MIN) } else { i64::from(i32::MAX) }
+                if neg_e {
+                    i64::from(i32::MIN)
+                } else {
+                    i64::from(i32::MAX)
+                }
             } else if neg_e {
                 -(abs as i64)
             } else {
@@ -342,12 +379,15 @@ impl Builder<'_> {
         if integer {
             if nd <= 18 {
                 let n = mantissa as i64;
-                return self.push(Entry::Int(if negative { -n } else { n })).map(|_| ());
+                return self
+                    .push(Entry::Int(if negative { -n } else { n }))
+                    .map(|_| ());
             }
-            let off = self.tape.strings.len() as u32;
-            self.tape.strings.extend_from_slice(text);
             return self
-                .push(Entry::Big { off, len: text.len() as u32 })
+                .push(Entry::Big {
+                    off: start as u32,
+                    len: text.len() as u32,
+                })
                 .map(|_| ());
         }
         if let Some(p) = point {
@@ -355,9 +395,17 @@ impl Builder<'_> {
         }
         let ndi = nd as i64;
         let d = if exponent >= i64::from(i32::MAX) {
-            if negative { f64::NEG_INFINITY } else { f64::INFINITY }
+            if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
         } else if exponent <= i64::from(i32::MIN) || (nd <= 18 && ndi + exponent < -324) {
-            if negative { -0.0 } else { 0.0 }
+            if negative {
+                -0.0
+            } else {
+                0.0
+            }
         } else if nd > 18 || ndi + exponent < -307 {
             core::str::from_utf8(text)
                 .ok()
@@ -368,6 +416,51 @@ impl Builder<'_> {
         };
         self.push(Entry::Float(d)).map(|_| ())
     }
+}
+
+/// The decimal digits at `*i`, accumulated into `*acc` - wrapping, as the
+/// json gem's accumulator wraps, which a mantissa of more than 19 digits
+/// does not use - and how many there were. Eight at a time where eight are
+/// digits (json's SWAR test and conversion), then one at a time.
+#[inline(always)]
+fn digits_swar(s: &[u8], i: &mut usize, acc: &mut u64) -> usize {
+    let from = *i;
+    while let Some(chunk) = s.get(*i..*i + 8) {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(chunk);
+        let x = u64::from_le_bytes(w);
+        /* Each byte 0x30..=0x39 maps to a nibble pair 0x33. */
+        let m = (x & 0xF0F0_F0F0_F0F0_F0F0)
+            | ((x.wrapping_add(0x0606_0606_0606_0606) & 0xF0F0_F0F0_F0F0_F0F0) >> 4);
+        if m != 0x3333_3333_3333_3333 {
+            break;
+        }
+        *acc = acc.wrapping_mul(100_000_000).wrapping_add(eight_digits(x));
+        *i += 8;
+    }
+    while let Some(&d) = s.get(*i) {
+        if !d.is_ascii_digit() {
+            break;
+        }
+        *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+        *i += 1;
+    }
+    *i - from
+}
+
+/// Eight ASCII digits, the first in the lowest byte, as their value
+/// (simdjson's `parse_eight_digits_unrolled`).
+#[inline(always)]
+fn eight_digits(x: u64) -> u64 {
+    const MASK: u64 = 0x0000_00FF_0000_00FF;
+    const MUL1: u64 = 0x000F_4240_0000_0064; // 100 + (1000000 << 32)
+    const MUL2: u64 = 0x0000_2710_0000_0001; // 1 + (10000 << 32)
+    let v = x.wrapping_sub(0x3030_3030_3030_3030);
+    let v = v.wrapping_mul(10).wrapping_add(v >> 8);
+    ((v & MASK)
+        .wrapping_mul(MUL1)
+        .wrapping_add(((v >> 16) & MASK).wrapping_mul(MUL2)))
+        >> 32
 }
 
 /// `\uXXXX` at `i` (a surrogate in a pair): the character and the bytes
@@ -396,5 +489,38 @@ fn unicode(s: &[u8], i: usize) -> Result<(char, usize), ParseError> {
         }
         0xdc00..=0xdfff => Err(ParseError("unpaired trailing surrogate")),
         _ => Ok((char::from_u32(u).unwrap_or('\u{fffd}'), 6)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::digits_swar;
+
+    #[test]
+    fn swar_digits_match_one_at_a_time() {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let n = (x % 30) as usize;
+            let mut s: Vec<u8> = (0..n)
+                .map(|k| b'0' + ((x >> (k % 60)) % 10) as u8)
+                .collect();
+            s.push(if x & 1 == 0 { b'.' } else { b',' });
+            s.extend_from_slice(b"123");
+            let (mut i, mut acc) = (0usize, 7u64);
+            let got = digits_swar(&s, &mut i, &mut acc);
+            let mut want_acc = 7u64;
+            for &d in &s[..n] {
+                want_acc = want_acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+            }
+            assert_eq!(
+                (got, i, acc),
+                (n, n, want_acc),
+                "{:?}",
+                String::from_utf8_lossy(&s)
+            );
+        }
     }
 }

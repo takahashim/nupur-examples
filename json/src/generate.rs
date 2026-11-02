@@ -562,11 +562,11 @@ pub fn utf8_text(ruby: &Ruby, s: RString) -> Result<nupur::utf8_copy::Utf8Copy, 
     })
 }
 
-fn itoa_buf() -> [u8; 24] {
+pub fn itoa_buf() -> [u8; 24] {
     [0u8; 24]
 }
 
-fn itoa(n: i64, buf: &mut [u8; 24]) -> &[u8] {
+pub fn itoa(n: i64, buf: &mut [u8; 24]) -> &[u8] {
     let mut m = n.unsigned_abs();
     let mut at = buf.len();
     loop {

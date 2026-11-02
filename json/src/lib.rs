@@ -269,13 +269,27 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     m.define_module_function("pretty_generate", function!(pretty_generate, -1))?;
     m.define_module_function("parse", function!(parse, -1))?;
 
-    /* The document prototype. */
+    /* Documents: a parse into a tape, read where it is asked. */
     let doc_class = m.define_data_class("Document", None)?;
     doc::DOC_CLASS.set(doc_class)?;
+    let node_class = m.define_data_class("Node", None)?;
+    doc::NODE_CLASS.set(node_class)?;
     m.define_module_function("load", function!(doc::load, -1))?;
-    doc_class.define_method("to_ruby", nupur::method!(doc::to_ruby, 0))?;
-    doc_class.define_method("dig", nupur::method!(doc::dig, -1))?;
-    doc_class.define_method("size", nupur::method!(doc::size, 0))?;
+    let enumerable =
+        nupur::rb::RModule::from_value(ruby.class_object().const_get(ruby, "Enumerable")?)
+            .ok_or_else(|| nupur::rb::error::internal_error("Enumerable is not a module"))?;
+    for class in [doc_class, node_class] {
+        class.include_module(enumerable)?;
+        class.define_method("[]", nupur::method!(doc::aref, 1))?;
+        class.define_method("dig", nupur::method!(doc::dig, -1))?;
+        class.define_method("to_ruby", nupur::method!(doc::to_ruby, 0))?;
+        class.define_method("to_json", nupur::method!(doc::to_json, 0))?;
+        class.define_method("size", nupur::method!(doc::size, 0))?;
+        class.define_method("keys", nupur::method!(doc::keys, 0))?;
+        class.define_method("each", nupur::method!(doc::each, 0))?;
+        class.define_method("array?", nupur::method!(doc::is_array, 0))?;
+        class.define_method("object?", nupur::method!(doc::is_object, 0))?;
+    }
     doc_class.define_method("__to_structs", nupur::method!(doc::to_structs, 2))?;
     Ok(())
 }
