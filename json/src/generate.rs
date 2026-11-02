@@ -208,7 +208,7 @@ impl<'a> Generator<'a> {
         let ruby = self.ruby;
         let to_json = TO_JSON.get(ruby)?;
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 runs_callers_ruby,
                 reason = "non-strict generate calls an object's to_json, as the json gem does;                           the generator holds no borrow of Ruby state across it"
@@ -221,7 +221,7 @@ impl<'a> Generator<'a> {
         }
         let state = self.state()?;
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 runs_callers_ruby,
                 reason = "non-strict generate calls an object's to_json, as the json gem does; \
@@ -257,7 +257,7 @@ impl<'a> Generator<'a> {
     fn call_to_s(&mut self, v: Value) -> Result<RString, Error> {
         let to_s = TO_S.get(self.ruby)?;
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 runs_callers_ruby,
                 reason = "non-strict generate writes an object with no to_json as its to_s, \
@@ -313,7 +313,7 @@ impl<'a> Generator<'a> {
             return Ok(h.as_value());
         };
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 runs_callers_ruby,
                 reason = "JSON::State.new is the json gem's own, called only to hand its to_json a state"
@@ -412,7 +412,7 @@ impl<'a> Generator<'a> {
         let out = &mut self.out;
         let rec = &mut self.rec;
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 ruby_in_gvl_released_body,
                 reason = "escape.rs imports nothing of Nupur's or Ruby's, and tape::Record nothing but bytes::find: they read bytes and write bytes"

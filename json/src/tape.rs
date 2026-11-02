@@ -546,7 +546,7 @@ struct Built {
     reason = "parse refuses a source of u32::MAX bytes or more"
 )]
 #[cfg_attr(
-    dylint_lib = "makiri_lints",
+    dylint_lib = "nupur_lints",
     allow(
         c_integer_outside_int,
         reason = "a source offset, under u32::MAX by parse's check"

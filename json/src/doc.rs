@@ -58,7 +58,7 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let copy = nupur::string::read_bytes(source)?;
     let tape = if release {
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 ruby_in_gvl_released_body,
                 reason = "tape.rs names nothing of Nupur's but bytes::find, which is Ruby-free, and the stack probe, which Nupur hands out for GVL-released bodies"
@@ -323,7 +323,7 @@ pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
             v
         };
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 runs_callers_ruby,
                 reason = "#each yields to the caller's block, as Enumerable expects"
@@ -387,7 +387,7 @@ pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
             std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS)
         });
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(
                 ruby_in_gvl_released_body,
                 reason = "write_parts reads the tape and writes bytes: escape.rs, fpconv.rs and itoa name nothing of Ruby's"
@@ -951,7 +951,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
         .ok_or_else(|| nupur::rb::error::type_error("a Struct or Data class"))?;
     /* The members' names, as bytes. */
     #[cfg_attr(
-        dylint_lib = "makiri_lints",
+        dylint_lib = "nupur_lints",
         allow(
             runs_callers_ruby,
             reason = "a prototype: the class's own members list"
@@ -1028,7 +1028,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
             }
         }
         #[cfg_attr(
-            dylint_lib = "makiri_lints",
+            dylint_lib = "nupur_lints",
             allow(runs_callers_ruby, reason = "a prototype: Struct.new / Data.new")
         )]
         let obj = klass.call_method(ruby, "new", &vals[..names.len().min(64)])?;

@@ -175,7 +175,7 @@ bundle install
 bundle exec rake compile
 bundle exec rake spec       # against json 3.1.0
 bundle exec rake symbols    # only Init_nupur_json and ruby_abi_version exported
-MAKIRI_LINTS_EXTENSION=nupur_json cargo dylint --path ../makiri/ext/makiri/rust/lints/makiri_lints --no-deps
+NUPUR_LINTS_EXTENSION=nupur_json cargo dylint --path ../makiri/ext/makiri/rust/lints/nupur_lints --no-deps
 ```
 
 ## Performance

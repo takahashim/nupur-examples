@@ -17,7 +17,7 @@ These are on Makiri's branch `nupur-json-prereqs`.
   with the digits checked first).
 - **No public Symbol name.** Nupur now has `Symbol::name`.
 - **No class name for a message.** `describe::ClassName` is now public.
-- **No lints outside Makiri.** `MAKIRI_LINTS_EXTENSION=nupur_json` runs the
+- **No lints outside Makiri.** `NUPUR_LINTS_EXTENSION=nupur_json` runs the
   layer's lints over this crate.
 - **No way to call a method of any object.** Nupur now has `rb::call`:
   `public_method` (`rb_funcallv_public`), `responds_to` (`rb_respond_to`)
