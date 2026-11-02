@@ -6,3 +6,8 @@ gem "rake"
 gem "rb_sys"
 gem "rspec"
 gem "json", "3.1.0"
+
+group :bench do
+  gem "benchmark-ips"
+  gem "oj"
+end

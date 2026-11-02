@@ -87,3 +87,45 @@ bundle exec rake spec       # against json 3.1.0
 bundle exec rake symbols    # only Init_nupur_json and ruby_abi_version exported
 MAKIRI_LINTS_EXTENSION=nupur_json cargo dylint --path ../makiri/ext/makiri/rust/lints/makiri_lints --no-deps
 ```
+
+## Performance
+
+Measured 2026-11-02 on an Apple M2 with Ruby 3.4.9, json 3.1.0 and Oj 3.17.7
+(`bench/bench.rb`, over json's own corpora). Higher is better. NupurJSON
+answers byte for byte as json does on every corpus. Oj differs from json
+on canada.json (Float digits), so that row is not like for like.
+
+| corpus | operation | json (i/s) | oj (i/s) | nupur (i/s) | nupur / json |
+| --- | --- | ---: | ---: | ---: | ---: |
+| activitypub | parse | 11624.2 | 9917.9 | 4739.5 | 0.41x |
+| activitypub | generate | 34056.6 | 28212.5 | 4130.0 | 0.12x |
+| activitypub | generate strict | 33652.5 | - | 4895.2 | 0.15x |
+| activitypub | pretty | 19626.1 | - | 3956.8 | 0.2x |
+| canada | parse | 290.9 | 27.4 | 84.6 | 0.29x |
+| canada | generate | 170.8 | 13.9 | 133.2 | 0.78x |
+| canada | generate strict | 170.7 | - | 133.6 | 0.78x |
+| canada | pretty | 89.0 | - | 82.2 | 0.92x |
+| citm_catalog | parse | 593.1 | 347.6 | 190.3 | 0.32x |
+| citm_catalog | generate | 1649.6 | 1207.9 | 286.9 | 0.17x |
+| citm_catalog | generate strict | 1640.7 | - | 428.4 | 0.26x |
+| citm_catalog | pretty | 670.3 | - | 235.6 | 0.35x |
+| ohai | parse | 11924.9 | 10575.3 | 5550.9 | 0.47x |
+| ohai | generate | 41873.9 | 35260.1 | 6942.1 | 0.17x |
+| ohai | generate strict | 41848.3 | - | 9098.2 | 0.22x |
+| ohai | pretty | 23512.9 | - | 6260.3 | 0.27x |
+| twitter | parse | 1188.4 | 779.9 | 362.6 | 0.31x |
+| twitter | generate | 3453.1 | 2697.2 | 452.0 | 0.13x |
+| twitter | generate strict | 3454.0 | - | 565.1 | 0.16x |
+| twitter | pretty | 1706.6 | - | 397.3 | 0.23x |
+
+NupurJSON is 2 to 8 times slower than json. Sampling twitter.json shows
+where the time goes:
+
+- **generate:** escaping a string byte by byte (34%; json scans with a
+  table and SIMD), copying every String out and validating it as UTF-8
+  again (11%; Nupur never trusts the cached coderange), and copying each
+  Hash's pairs before the walk outside strict mode (14%).
+- **parse:** `rb_protect` around every call that allocates (21%; each
+  push, `[]=` and String is a protected call in Nupur), hashing each key
+  twice for the duplicate-key check (23%), and scanning strings and
+  whitespace byte by byte (18%).
