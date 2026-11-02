@@ -56,6 +56,38 @@ RSpec.describe "NupurJSON.load" do
     expect(d["a"].to_json).to eq('[1,"q\\"x",{"z":1000.0}]')
   end
 
+  it "writes a large place in parallel runs to the same text as json" do
+    rng = Random.new(12)
+    row = ->(i) { { "i" => i, "f" => i * 0.25, "s" => "v\"#{i}", "a" => [i, nil, true] } }
+    shapes = [
+      Array.new(20_000) { |i| row.(i) },                                  # an array, split at the top
+      Array.new(20_000) { |i| ["k#{i}", row.(i)] }.to_h,                   # an object's pairs
+      { "meta" => { "n" => 1 }, "rows" => Array.new(20_000) { |i| row.(i) }, "end" => [1, 2] }, # down the heavy child
+      [[{ "deep" => Array.new(30_000) { |i| [i, "x"] } }], "tail"],       # down two more
+      [Array.new(30_000) { |i| i }, Array.new(30_000) { |i| i }],          # no child holds half
+      [Array.new(70_000) { |i| i }],                                     # a heavy child of scalars
+      Array.new(3) { Array.new(30_000) { rng.rand } }                      # too few children to share
+    ]
+    shapes.each do |v|
+      text = JSON.generate(v)
+      d = NupurJSON.load(text)
+      expect(d.to_json).to eq(text)
+      expect(NupurJSON.load(JSON.pretty_generate(v)).to_json).to eq(text)
+    end
+    big = NupurJSON.load(JSON.generate(shapes[2]))
+    expect(big["rows"].to_json).to eq(JSON.generate(shapes[2]["rows"]))
+  end
+
+  it "writes the deepest document it loads, on a small Fiber and across threads" do
+    deep = "[" * 9_990 + "1" + "]" * 9_990
+    wide = "[#{Array.new(20_000) { |i| i.even? ? deep : '{"a":{}}' }.join(',')}]"
+    [deep, "{\"k\":#{deep}}", wide, "[[{}],[],{},#{deep}]"].each do |text|
+      d = NupurJSON.load(text)
+      expect(d.to_json).to eq(text)
+      expect(Fiber.new { d.to_json }.resume).to eq(text)
+    end
+  end
+
   it "keeps the document alive while a Node is held" do
     node = NupurJSON.load('{"a":{"b":[1,2,3]}}')["a"]["b"]
     GC.start(full_mark: true, immediate_sweep: true)

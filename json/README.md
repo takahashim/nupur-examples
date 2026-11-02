@@ -71,10 +71,13 @@ gets slower with more Ractors, as they contend for allocation and GC.
 
 A document reads only what it is asked for, so it is the faster way when
 a part is read; making everything (`to_ruby`) is not faster than `parse`.
-`to_json` writes from the tape with no Ruby value made: 1.25 to 1.61
-times json's `generate` of the same data, except on canada.json (0.91),
-where formatting the floats - json's Grisu2, ported, at the C's speed -
-is nearly all the work.
+`to_json` writes from the tape with no Ruby value made. A place of 8,192
+entries or more is written with the GVL released, split across up to
+eight threads (the tape is immutable, so they share it): 1.6 to 2.5 times
+json's `generate` of the same data on twitter, citm_catalog and canada.
+Smaller documents are written on one thread, at 1.2 to 1.6 times json.
+longtext.json gains less from threads (about 1.3 times json), because
+filling a 2.6 MB String costs more than writing its contents.
 
 ## What matches the json gem
 

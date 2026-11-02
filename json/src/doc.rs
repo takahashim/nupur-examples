@@ -286,94 +286,320 @@ pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
 /// Ruby value made - the text `NupurJSON.generate(to_ruby)` writes.
 pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (doc, _, at) = resolve(this)?;
-    let tape = &doc.data().tape;
-    let mut out = Vec::new();
-    out.try_reserve(tape.source.len().min(1 << 20))
-        .map_err(|_| no_memory())?;
-    write_json(tape, at, &mut out).map_err(|()| no_memory())?;
-    Ok(nupur::string::utf8_str(ruby, &out)?.as_value())
+    let tape: &Tape = &doc.data().tape;
+    let size = skip(tape, at) - at;
+    let parts = if size < PARALLEL_ENTRIES {
+        write_parts(tape, at, 1)
+    } else {
+        /* The tape is plain data, immutable, in an allocation of its own
+         * that compaction does not move, and `doc` keeps its object alive
+         * on this frame: it is read with the GVL released, by several
+         * threads at once. */
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let threads = *CORES.get_or_init(|| {
+            std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS)
+        });
+        #[cfg_attr(
+            dylint_lib = "makiri_lints",
+            allow(
+                ruby_in_gvl_released_body,
+                reason = "write_parts reads the tape and writes bytes: escape.rs, fpconv.rs and itoa name nothing of Ruby's"
+            )
+        )]
+        let written = nupur::gvl::without_gvl(ruby, move || write_parts(tape, at, threads))?;
+        written
+    }
+    .map_err(|()| no_memory())?;
+    let total = parts.iter().map(Vec::len).sum();
+    Ok(nupur::string::utf8_str_from_slices(ruby, parts.iter().map(Vec::as_slice), total)?.as_value())
 }
 
+/// A subtree of this many entries is written with the GVL released, by
+/// several threads: below it, a thread costs more than it saves.
+const PARALLEL_ENTRIES: usize = 8 * 1024;
+const MAX_THREADS: usize = 8;
+
+/// The subtree at `at` as compact JSON, in parts to concatenate: one part,
+/// or - given `threads` > 1 and a container to split - the text before the
+/// split, its children in `threads` runs written at once, and the text
+/// after it.
+fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, ()> {
+    let one = |at| -> Result<Vec<Vec<u8>>, ()> {
+        let mut out = Vec::new();
+        out.try_reserve(tape.source.len().min(1 << 20)).map_err(|_| ())?;
+        write_json(tape, at, &mut out)?;
+        Ok(vec![out])
+    };
+    if threads < 2 {
+        return one(at);
+    }
+    let Some(split) = heavy(tape, at, threads) else {
+        return one(at);
+    };
+    /* Before the split container's children, and after them. */
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    let mut hole = Hole {
+        at: split,
+        after: false,
+    };
+    write_holed(tape, at, &mut prefix, &mut suffix, &mut hole)?;
+    /* The children in runs of about equal entries. */
+    let (children, object) = children_of(tape, split)?;
+    let total: usize = skip(tape, split) - split - 1;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    runs.try_reserve_exact(threads).map_err(|_| ())?;
+    let (mut from, mut acc) = (0usize, 0usize);
+    for (n, &(start, end)) in children.iter().enumerate() {
+        acc += end - start;
+        if acc * threads >= total * (runs.len() + 1) && n + 1 < children.len() && runs.len() + 1 < threads {
+            runs.push((from, n + 1));
+            from = n + 1;
+        }
+    }
+    runs.push((from, children.len()));
+    let run = |(a, b): (usize, usize)| -> Result<Vec<u8>, ()> {
+        let mut out = Vec::new();
+        for (n, &(start, _)) in children.get(a..b).ok_or(())?.iter().enumerate() {
+            if a + n > 0 {
+                out.try_reserve(1).map_err(|_| ())?;
+                out.push(b',');
+            }
+            let next = write_json(tape, start, &mut out)?;
+            if object {
+                out.try_reserve(1).map_err(|_| ())?;
+                out.push(b':');
+                write_json(tape, next, &mut out)?;
+            }
+        }
+        Ok(out)
+    };
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    parts.try_reserve_exact(runs.len() + 2).map_err(|_| ())?;
+    parts.push(prefix);
+    std::thread::scope(|scope| -> Result<(), ()> {
+        /* The first run is this thread's; a thread the system will not
+         * make leaves its run to this one too, after. */
+        let mut handles = Vec::new();
+        handles.try_reserve_exact(runs.len()).map_err(|_| ())?;
+        for &r in runs.iter().skip(1) {
+            let spawned = std::thread::Builder::new().spawn_scoped(scope, move || run(r));
+            handles.push((r, spawned.ok()));
+        }
+        parts.push(run(runs.first().copied().ok_or(())?)?);
+        for (r, handle) in handles {
+            parts.push(match handle {
+                Some(h) => h.join().unwrap_or(Err(()))?,
+                None => run(r)?,
+            });
+        }
+        Ok(())
+    })?;
+    parts.push(suffix);
+    Ok(parts)
+}
+
+/// The container under `at` to split among `threads`: down the heaviest
+/// child while it holds more than half the entries, and then the container
+/// reached, if it has enough children to share out.
+fn heavy(tape: &Tape, at: usize, threads: usize) -> Option<usize> {
+    let mut c = at;
+    /* [`write_holed`] recurses down to the split: a few levels, not the
+     * tape's 10,000. */
+    for _ in 0..MAX_SPLIT_DEPTH {
+        if !matches!(tape.entries.get(c), Some(Entry::Array { .. } | Entry::Object { .. })) {
+            return None;
+        }
+        let (children, object) = children_of(tape, c).ok()?;
+        let total = skip(tape, c) - c - 1;
+        let heaviest = children
+            .iter()
+            .map(|&(start, end)| (end - start, if object { start + 1 } else { start }))
+            .max();
+        match heaviest {
+            Some((size, value)) if size * 2 > total => match tape.entries.get(value) {
+                Some(Entry::Array { .. } | Entry::Object { .. }) => c = value,
+                _ => return None,
+            },
+            _ if children.len() >= threads * 2 => return Some(c),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// How far [`heavy`] goes down looking for a container to split.
+const MAX_SPLIT_DEPTH: usize = 16;
+
+/// A container's children as tape ranges: an array's elements, or an
+/// object's pairs (key and value together); and whether it is an object.
+fn children_of(tape: &Tape, c: usize) -> Result<(Vec<(usize, usize)>, bool), ()> {
+    let (len, object) = match tape.entries.get(c) {
+        Some(Entry::Array { len, .. }) => (*len as usize, false),
+        Some(Entry::Object { len, .. }) => (*len as usize, true),
+        _ => return Ok((Vec::new(), false)),
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| ())?;
+    let mut i = c + 1;
+    for _ in 0..len {
+        let start = i;
+        i = if object { skip(tape, skip(tape, i)) } else { skip(tape, i) };
+        out.push((start, i));
+    }
+    Ok((out, object))
+}
+
+/// Where [`write_holed`] leaves a container's children out: the container's
+/// index, and whether its children have been passed (from then on the text
+/// goes to the suffix).
+struct Hole {
+    at: usize,
+    after: bool,
+}
+
+/// The subtree at `i` written as [`write_json`] writes it, but for the
+/// children of the container `hole.at`: what comes before them goes to
+/// `prefix`, what comes after to `suffix`.
+fn write_holed(
+    tape: &Tape,
+    i: usize,
+    prefix: &mut Vec<u8>,
+    suffix: &mut Vec<u8>,
+    hole: &mut Hole,
+) -> Result<usize, ()> {
+    let Some(&e) = tape.entries.get(i) else { return Err(()) };
+    let (len, end, open, close, object) = match e {
+        Entry::Array { len, end } => (len, end, b'[', b']', false),
+        Entry::Object { len, end } => (len, end, b'{', b'}', true),
+        _ => {
+            let out = if hole.after { suffix } else { prefix };
+            return write_json(tape, i, out);
+        }
+    };
+    let push = |out: &mut Vec<u8>, b: u8| -> Result<(), ()> {
+        out.try_reserve(1).map_err(|_| ())?;
+        out.push(b);
+        Ok(())
+    };
+    if i == hole.at {
+        push(prefix, open)?;
+        hole.after = true;
+        push(suffix, close)?;
+        return Ok(end as usize);
+    }
+    push(if hole.after { &mut *suffix } else { &mut *prefix }, open)?;
+    let mut k = i + 1;
+    for n in 0..len {
+        if n > 0 {
+            push(if hole.after { &mut *suffix } else { &mut *prefix }, b',')?;
+        }
+        if object {
+            let out = if hole.after { &mut *suffix } else { &mut *prefix };
+            k = write_json(tape, k, out)?;
+            push(out, b':')?;
+        }
+        k = write_holed(tape, k, prefix, suffix, hole)?;
+    }
+    push(if hole.after { &mut *suffix } else { &mut *prefix }, close)?;
+    Ok(end as usize)
+}
+
+/// The subtree at `i` as compact JSON onto `out`; the index past it. A walk
+/// down the tape in order, its open containers on a heap stack rather than
+/// the native one: the tape nests 10,000 deep, and this runs on threads of
+/// its own as well as on Ruby's, whatever stack that has.
 fn write_json(tape: &Tape, i: usize, out: &mut Vec<u8>) -> Result<usize, ()> {
+    /// An open container: its children still to write (an object's count
+    /// keys and values apart), whether it is an object, and how many of
+    /// them are written.
+    struct Open {
+        items: u64,
+        written: u64,
+        object: bool,
+    }
+    let put = |out: &mut Vec<u8>, b: u8| -> Result<(), ()> {
+        out.try_reserve(1).map_err(|_| ())?;
+        out.push(b);
+        Ok(())
+    };
+    let mut open: Vec<Open> = Vec::new();
+    let mut k = i;
+    loop {
+        /* The separator before this child of the container open above. */
+        if let Some(top) = open.last_mut() {
+            if top.written > 0 {
+                put(out, if top.object && top.written % 2 == 1 { b':' } else { b',' })?;
+            }
+            top.written += 1;
+        }
+        let Some(&e) = tape.entries.get(k) else { return Err(()) };
+        k += 1;
+        match e {
+            Entry::Array { len, .. } | Entry::Object { len, .. } => {
+                let object = matches!(e, Entry::Object { .. });
+                put(out, if object { b'{' } else { b'[' })?;
+                open.try_reserve(1).map_err(|_| ())?;
+                open.push(Open {
+                    items: u64::from(len) * if object { 2 } else { 1 },
+                    written: 0,
+                    object,
+                });
+            }
+            _ => write_scalar(tape, &e, out)?,
+        }
+        /* Close every container this child finished. */
+        while let Some(top) = open.last() {
+            if top.written < top.items {
+                break;
+            }
+            put(out, if top.object { b'}' } else { b']' })?;
+            open.pop();
+        }
+        if open.is_empty() {
+            return Ok(k);
+        }
+    }
+}
+
+/// A scalar entry as JSON onto `out`.
+fn write_scalar(tape: &Tape, e: &Entry, out: &mut Vec<u8>) -> Result<(), ()> {
     let mode = crate::escape::Mode {
         script_safe: false,
         ascii_only: false,
-    };
-    let Some(e) = tape.entries.get(i) else {
-        return Err(());
     };
     let put = |out: &mut Vec<u8>, b: &[u8]| -> Result<(), ()> {
         out.try_reserve(b.len()).map_err(|_| ())?;
         out.extend_from_slice(b);
         Ok(())
     };
-    Ok(match *e {
-        Entry::Null => {
-            put(out, b"null")?;
-            i + 1
-        }
-        Entry::True => {
-            put(out, b"true")?;
-            i + 1
-        }
-        Entry::False => {
-            put(out, b"false")?;
-            i + 1
-        }
+    match *e {
+        Entry::Null => put(out, b"null"),
+        Entry::True => put(out, b"true"),
+        Entry::False => put(out, b"false"),
         Entry::Int(n) => {
             let mut buf = crate::generate::itoa_buf();
-            put(out, crate::generate::itoa(n, &mut buf))?;
-            i + 1
+            put(out, crate::generate::itoa(n, &mut buf))
         }
         Entry::Float(d) => {
             out.try_reserve(32).map_err(|_| ())?;
             crate::fpconv::write(d, out);
-            i + 1
+            Ok(())
         }
-        Entry::Big { .. } => {
-            put(out, tape.text(e))?;
-            i + 1
-        }
+        Entry::Big { .. } => put(out, tape.text(e)),
         /* A string with no escape in the source needs none written: it
          * holds no control character and no quote or backslash. */
         Entry::Str { .. } => {
-            out.try_reserve(tape.text(e).len() + 2).map_err(|_| ())?;
+            let text = tape.text(e);
+            out.try_reserve(text.len() + 2).map_err(|_| ())?;
             out.push(b'"');
-            out.extend_from_slice(tape.text(e));
+            out.extend_from_slice(text);
             out.push(b'"');
-            i + 1
+            Ok(())
         }
-        Entry::Esc { .. } => {
-            crate::escape::write_quoted(tape.text(e), mode, out)?;
-            i + 1
-        }
-        Entry::Array { len, end } => {
-            put(out, b"[")?;
-            let mut k = i + 1;
-            for n in 0..len {
-                if n > 0 {
-                    put(out, b",")?;
-                }
-                k = write_json(tape, k, out)?;
-            }
-            put(out, b"]")?;
-            end as usize
-        }
-        Entry::Object { len, end } => {
-            put(out, b"{")?;
-            let mut k = i + 1;
-            for n in 0..len {
-                if n > 0 {
-                    put(out, b",")?;
-                }
-                k = write_json(tape, k, out)?;
-                put(out, b":")?;
-                k = write_json(tape, k, out)?;
-            }
-            put(out, b"}")?;
-            end as usize
-        }
-    })
+        Entry::Esc { .. } => crate::escape::write_quoted(tape.text(e), mode, out),
+        Entry::Array { .. } | Entry::Object { .. } => Err(()),
+    }
 }
 
 /// The index past the value at `i`.
