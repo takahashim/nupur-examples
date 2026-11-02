@@ -8,7 +8,10 @@
 //! through Nupur by type and header class, a Hash walked in place.
 
 use nupur::encoding::Encoding;
-use nupur::rb::{prelude::*, Error, Float, Integer, RArray, RHash, RString, Ruby, Symbol, Value};
+use nupur::rb::call::IdConst;
+use nupur::rb::{
+    prelude::*, Error, Float, Integer, RArray, RClass, RHash, RModule, RString, Ruby, Symbol, Value,
+};
 use nupur::string::ReadError;
 
 use crate::errors::{generator_error, nesting_error, no_memory};
@@ -165,12 +168,124 @@ impl<'a> Generator<'a> {
     }
 
     /// A value with no native form: refused in strict mode, as the json gem
-    /// refuses it.
+    /// refuses it. Otherwise its `to_json(state)`, when it has a public
+    /// one, written as it answers - with the json gem loaded, every object
+    /// has one (its `Object#to_json`) - or else its `to_s`, as a string.
     fn general(&mut self, v: Value) -> Result<(), Error> {
-        Err(generator_error(format_args!(
-            "{} not allowed in JSON",
-            nupur::describe::ClassName(v)
-        )))
+        if self.opts.strict {
+            return Err(generator_error(format_args!(
+                "{} not allowed in JSON",
+                nupur::describe::ClassName(v)
+            )));
+        }
+        let ruby = self.ruby;
+        let to_json = TO_JSON.get(ruby)?;
+        #[cfg_attr(
+            dylint_lib = "makiri_lints",
+            allow(
+                runs_callers_ruby,
+                reason = "non-strict generate calls an object's to_json, as the json gem does;                           the generator holds no borrow of Ruby state across it"
+            )
+        )]
+        let responds = nupur::rb::call::responds_to(v, to_json)?;
+        if !responds {
+            let s = self.call_to_s(v)?;
+            return self.string(s);
+        }
+        let state = self.state()?;
+        #[cfg_attr(
+            dylint_lib = "makiri_lints",
+            allow(
+                runs_callers_ruby,
+                reason = "non-strict generate calls an object's to_json, as the json gem does; \
+                          the generator holds no borrow of Ruby state across it"
+            )
+        )]
+        let answer = nupur::rb::call::public_method(v, to_json, &[state])?;
+        let Some(text) = RString::from_value(answer) else {
+            return Err(nupur::rb::error::type_error(format_args!(
+                "wrong argument type {} (expected String)",
+                nupur::describe::ClassName(answer)
+            )));
+        };
+        /* The json gem appends what `to_json` answered unchecked; here it
+         * must at least be UTF-8, so the result is a valid String. */
+        let bytes = nupur::string::read_bytes(text)?;
+        if core::str::from_utf8(&bytes).is_err() {
+            return Err(generator_error(
+                "source sequence is illegal/malformed utf-8 (from to_json)",
+            ));
+        }
+        self.put(&bytes)
+    }
+
+    /// `v.to_s`, which must be a String - no `to_str` is called.
+    fn call_to_s(&mut self, v: Value) -> Result<RString, Error> {
+        let to_s = TO_S.get(self.ruby)?;
+        #[cfg_attr(
+            dylint_lib = "makiri_lints",
+            allow(
+                runs_callers_ruby,
+                reason = "non-strict generate writes an object with no to_json as its to_s, \
+                          as the json gem does"
+            )
+        )]
+        let s = nupur::rb::call::public_method(v, to_s, &[])?;
+        RString::from_value(s).ok_or_else(|| {
+            nupur::rb::error::type_error(format_args!(
+                "can't convert {} to String ({}#to_s gives {})",
+                nupur::describe::ClassName(v),
+                nupur::describe::ClassName(v),
+                nupur::describe::ClassName(s)
+            ))
+        })
+    }
+
+    /// The state a `to_json` is handed: a `JSON::State` when the json gem
+    /// is loaded - a `to_json` that hands it on (`to_h.to_json(state)`)
+    /// expects one, and ActiveSupport tells it from an options Hash - and
+    /// else the options as a Hash, which the json gem's `to_json` reads the
+    /// same way. Either carries the current depth, so a nested document
+    /// keeps its indentation.
+    fn state(&mut self) -> Result<Value, Error> {
+        let ruby = self.ruby;
+        let opts = self.opts;
+        let h = nupur::build::hash(ruby)?;
+        for (name, bytes) in [
+            ("indent", &opts.indent),
+            ("space", &opts.space),
+            ("space_before", &opts.space_before),
+            ("object_nl", &opts.object_nl),
+            ("array_nl", &opts.array_nl),
+        ] {
+            let s = nupur::string::utf8_str(ruby, bytes)?;
+            nupur::build::aset(h, nupur::build::symbol(ruby, name)?, s)?;
+        }
+        for (name, n) in [("max_nesting", opts.max_nesting), ("depth", self.depth)] {
+            let n = nupur::build::int(ruby, i64::try_from(n).unwrap_or(i64::MAX))?;
+            nupur::build::aset(h, nupur::build::symbol(ruby, name)?, n)?;
+        }
+        for (name, b) in [
+            ("allow_nan", opts.allow_nan),
+            ("ascii_only", opts.ascii_only),
+            ("script_safe", opts.script_safe),
+            ("allow_duplicate_key", opts.allow_duplicate_key),
+        ] {
+            let v = nupur::rb::value::boolean(ruby, b);
+            nupur::build::aset(h, nupur::build::symbol(ruby, name)?, v)?;
+        }
+        let Some(state_class) = json_state_class(ruby)? else {
+            return Ok(h.as_value());
+        };
+        #[cfg_attr(
+            dylint_lib = "makiri_lints",
+            allow(
+                runs_callers_ruby,
+                reason = "JSON::State.new is the json gem's own, called only to hand its to_json a state"
+            )
+        )]
+        let state = state_class.call_method(ruby, "new", &[h.as_value()])?;
+        Ok(state)
     }
 
     fn integer(&mut self, n: Integer) -> Result<(), Error> {
@@ -272,7 +387,22 @@ impl<'a> Generator<'a> {
         self.put(b"{")?;
         let mut first = true;
         let mut kinds = KeyKinds::default();
-        nupur::hash::hash_foreach(h, |k, v| {
+        /* Strict mode runs no Ruby, so the Hash is walked in place. A
+         * `to_json` may change the Hash under the walk, which the json gem
+         * meets with Ruby's "can't add a new key into hash during
+         * iteration"; here its pairs are copied first and walked as they
+         * were. */
+        let walk = |h: RHash,
+                    ruby: &Ruby,
+                    strict: bool,
+                    f: &mut dyn FnMut(Value, Value) -> Result<(), Error>| {
+            if strict {
+                nupur::hash::hash_foreach(h, f)
+            } else {
+                nupur::hash::each_pair(ruby, h, f)
+            }
+        };
+        walk(h, self.ruby, opts.strict, &mut |k, v| {
             if !first {
                 self.put(b",")?;
             }
@@ -308,10 +438,21 @@ impl<'a> Generator<'a> {
     /// name; any other key is refused in strict mode, as the json gem
     /// refuses it.
     fn key(&mut self, k: Value, kinds: &mut KeyKinds) -> Result<nupur::utf8_copy::Utf8Copy, Error> {
+        let ruby = self.ruby;
         let (text, is_sym) = if let Some(s) = RString::from_value(k) {
-            (utf8_text(self.ruby, s)?, false)
+            if !self.opts.strict && !k.has_class(ruby.class_string()) {
+                /* A String subclass's key is its `to_s`, as the json gem
+                 * reads one outside strict mode. */
+                let s = self.call_to_s(k)?;
+                (utf8_text(ruby, s)?, false)
+            } else {
+                (utf8_text(ruby, s)?, false)
+            }
         } else if let Some(sym) = Symbol::from_value(k) {
-            (utf8_text(self.ruby, sym.name()?)?, true)
+            (utf8_text(ruby, sym.name()?)?, true)
+        } else if !self.opts.strict {
+            let s = self.call_to_s(k)?;
+            (utf8_text(ruby, s)?, false)
         } else {
             return Err(generator_error(format_args!(
                 "{} not allowed as object key in JSON",
@@ -366,6 +507,25 @@ impl<'a> Generator<'a> {
         self.out.push(b'"');
         Ok(())
     }
+}
+
+static TO_JSON: IdConst = IdConst::new(c"to_json");
+static TO_S: IdConst = IdConst::new(c"to_s");
+
+/// `JSON::State`, when the json gem is loaded (or set to autoload); `None`
+/// when it is not, and nothing is loaded to find out.
+fn json_state_class(ruby: &Ruby) -> Result<Option<RClass>, Error> {
+    let object = ruby.class_object();
+    if !object.const_defined(ruby, "JSON")? {
+        return Ok(None);
+    }
+    let Some(json) = RModule::from_value(object.const_get(ruby, "JSON")?) else {
+        return Ok(None);
+    };
+    if !json.const_defined(ruby, "State")? {
+        return Ok(None);
+    }
+    Ok(RClass::from_value(json.const_get(ruby, "State")?))
 }
 
 /// Whether one Hash's keys are both Strings and Symbols, which could spell

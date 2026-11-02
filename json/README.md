@@ -8,7 +8,8 @@ is listed in `gaps.md`.
 The json gem (3.1.0) is the reference. The specs run every case through
 both and compare the answers: the same String, or an exception of the
 corresponding class. That covers random documents in every layout and
-escaping mode, 20,000 random Floats, and json's own output parsed back.
+escaping mode, 20,000 random Floats, json's own output parsed back, and
+objects with their own `to_json`.
 
 ```ruby
 require "nupur_json"
@@ -17,6 +18,20 @@ NupurJSON.generate({ "a" => [1, 2.5, nil] })        # => "{\"a\":[1,2.5,null]}"
 NupurJSON.pretty_generate({ a: 1 }, strict: true)
 NupurJSON.parse('{"a":[1,2.5,null]}', symbolize_names: true)
 ```
+
+## Strict and non-strict
+
+`strict: true` writes the native kinds only and runs none of the caller's
+Ruby. The default is `strict: false`, as in json. A value with no native
+form is then handed to its public `to_json(state)`, or written as its
+`to_s` when it has none. With the json gem loaded, every object has a
+`to_json` (json's `Object#to_json`), so the result is what json writes.
+
+The state handed on is a `JSON::State` when the json gem is loaded, and an
+options Hash when it is not. Either carries the current depth, so a
+`to_json` that hands the state on (`to_h.to_json(state)`) keeps the
+indentation of pretty output. A key that is not a String or Symbol is read
+through its `to_s`.
 
 ## What matches the json gem
 
@@ -51,6 +66,12 @@ NupurJSON.parse('{"a":[1,2.5,null]}', symbolize_names: true)
   `rfc8785`. For parse they are `on_load`, `decimal_class`,
   `object_class`, `array_class` and `create_additions`. An unknown option
   is an `ArgumentError` too, as in json.
+- **A Hash is walked as a copy of its pairs outside strict mode.** If a
+  `to_json` adds a key to the Hash being written, json raises Ruby's "can't
+  add a new key into hash during iteration". Here the pairs are copied
+  first and written as they were. An Array is read by index, its length
+  again at each step, as json reads it.
+- **What a `to_json` answers must be UTF-8.** json appends it unchecked.
 - **No conversion.** Options must be a Hash, and a `JSON::State` is not
   accepted. A layout option must be a String and a count an Integer.
   `generate(obj, io)` is not supported.

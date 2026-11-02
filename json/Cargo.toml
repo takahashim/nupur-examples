@@ -28,3 +28,8 @@ overflow-checks = true
 
 [profile.dev]
 panic = "unwind"
+
+# `rake dylint`-style runs set `dylint_lib`; the allows that name Nupur's
+# lints sit under `cfg_attr(dylint_lib = "makiri_lints", ...)`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }

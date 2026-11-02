@@ -19,8 +19,20 @@ These are on Makiri's branch `nupur-json-prereqs`.
 - **No class name for a message.** `describe::ClassName` is now public.
 - **No lints outside Makiri.** `MAKIRI_LINTS_EXTENSION=nupur_json` runs the
   layer's lints over this crate.
+- **No way to call a method of any object.** Nupur now has `rb::call`:
+  `public_method` (`rb_funcallv_public`), `responds_to` (`rb_respond_to`)
+  and `IdConst`, a name interned once. `runs_callers_ruby` reports each
+  call site, so each one here carries an `allow` with its reason.
+- **No test for a constant.** `Module::const_defined` tells whether
+  `JSON::State` exists without loading anything, and `Ruby::class_object`
+  is the root to ask.
 
 ## Open
+
+- **`cfg_attr(dylint_lib = ...)` needs a check-cfg entry.** An extension
+  that allows Nupur's lints must register `dylint_lib` in its
+  `Cargo.toml` (`[lints.rust] unexpected_cfgs`), or every allow warns.
+  Nupur's README should say so beside `large-error-threshold`.
 
 - **A Fixnum is told from a Bignum by `has_class`.** A Fixnum is an
   immediate, so it has no header and `has_class(class_integer())` is false
