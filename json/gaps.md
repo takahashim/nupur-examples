@@ -26,13 +26,12 @@ These are on Makiri's branch `nupur-json-prereqs`.
 - **No test for a constant.** `Module::const_defined` tells whether
   `JSON::State` exists without loading anything, and `Ruby::class_object`
   is the root to ask.
-
-## Open
-
 - **`cfg_attr(dylint_lib = ...)` needs a check-cfg entry.** An extension
   that allows Nupur's lints must register `dylint_lib` in its
-  `Cargo.toml` (`[lints.rust] unexpected_cfgs`), or every allow warns.
-  Nupur's README should say so beside `large-error-threshold`.
+  `Cargo.toml`, or every allow warns. Nupur's README now says so, beside
+  `large-error-threshold`.
+
+## Open
 
 - **A Fixnum is told from a Bignum by `has_class`.** A Fixnum is an
   immediate, so it has no header and `has_class(class_integer())` is false
