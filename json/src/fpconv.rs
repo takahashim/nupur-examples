@@ -182,16 +182,11 @@ fn normalized_boundaries(fp: Fp) -> (Fp, Fp) {
 }
 
 fn multiply(a: Fp, b: Fp) -> Fp {
-    const LOMASK: u64 = 0x0000_0000_FFFF_FFFF;
-    let ah_bl = (a.frac >> 32) * (b.frac & LOMASK);
-    let al_bh = (a.frac & LOMASK) * (b.frac >> 32);
-    let al_bl = (a.frac & LOMASK) * (b.frac & LOMASK);
-    let ah_bh = (a.frac >> 32) * (b.frac >> 32);
-    let mut tmp = (ah_bl & LOMASK) + (al_bh & LOMASK) + (al_bl >> 32);
-    /* round up */
-    tmp += 1u64 << 31;
+    /* The C's 32-bit split, rounded at bit 63: the high word of
+     * `a * b + 2^63`, which a 128-bit product gives in one step. */
+    let p = u128::from(a.frac) * u128::from(b.frac) + (1u128 << 63);
     Fp {
-        frac: ah_bh + (ah_bl >> 32) + (al_bh >> 32) + (tmp >> 32),
+        frac: (p >> 64) as u64,
         exp: a.exp + b.exp + 64,
     }
 }
@@ -215,35 +210,44 @@ fn generate_digits(fp: Fp, upper: Fp, lower: Fp, digits: &mut [u8; 18], k: &mut 
     let shift = u32::try_from(-upper.exp).unwrap_or(0);
     let one_frac = 1u64 << shift;
 
-    let mut part1 = upper.frac >> shift;
+    /* `upper.exp` is -60..=-32, so `shift` is 32..=60 and `part1` is below
+     * 2^32, as every divisor here (at most 10^9) is: the division is done
+     * in 32 bits, which is the C's 64-bit one's answer, and cheaper. */
+    let mut part1 = u32::try_from(upper.frac >> shift).unwrap_or(u32::MAX);
     let mut part2 = upper.frac & (one_frac - 1);
     let mut idx = 0usize;
     let mut kappa = 10;
 
-    let push = |digits: &mut [u8; 18], idx: &mut usize, digit: u64| {
-        if digit != 0 || *idx != 0 {
-            if let Some(slot) = digits.get_mut(*idx) {
-                *slot = b'0' + u8::try_from(digit % 10).unwrap_or(0);
-            }
-            *idx += 1;
-        }
-    };
+    const TENS32: [u32; 10] = [
+        1_000_000_000,
+        100_000_000,
+        10_000_000,
+        1_000_000,
+        100_000,
+        10_000,
+        1_000,
+        100,
+        10,
+        1,
+    ];
 
     /* 1000000000 */
-    let mut divp = 10;
-    while kappa > 0 {
-        let div = TENS[divp];
+    for &div in &TENS32 {
         let digit = part1 / div;
-        push(digits, &mut idx, digit);
-        part1 = part1.wrapping_sub(digit.wrapping_mul(div));
+        if digit != 0 || idx != 0 {
+            if let Some(slot) = digits.get_mut(idx) {
+                *slot = b'0' + (digit as u8);
+            }
+            idx += 1;
+        }
+        part1 -= digit * div;
         kappa -= 1;
-        let tmp = (part1 << shift).wrapping_add(part2);
+        let tmp = (u64::from(part1) << shift).wrapping_add(part2);
         if tmp <= delta {
             *k += kappa;
-            round_digit(digits, idx, delta, tmp, div << shift, wfrac);
+            round_digit(digits, idx, delta, tmp, u64::from(div) << shift, wfrac);
             return idx;
         }
-        divp += 1;
     }
 
     /* 10 */
@@ -253,7 +257,12 @@ fn generate_digits(fp: Fp, upper: Fp, lower: Fp, digits: &mut [u8; 18], k: &mut 
         delta = delta.wrapping_mul(10);
         kappa -= 1;
         let digit = part2 >> shift;
-        push(digits, &mut idx, digit);
+        if digit != 0 || idx != 0 {
+            if let Some(slot) = digits.get_mut(idx) {
+                *slot = b'0' + (digit as u8);
+            }
+            idx += 1;
+        }
         part2 &= one_frac - 1;
         if part2 < delta {
             *k += kappa;
@@ -287,15 +296,31 @@ fn grisu2(bits: u64, digits: &mut [u8; 18]) -> (usize, i32) {
     (n, kk)
 }
 
-fn emit_digits(digits: &[u8], k: i32, neg: bool, out: &mut Vec<u8>) {
+/// The digits, laid out as the json gem lays them out, into `b` from `n`.
+/// At most 32 bytes in all (the C's bound), so every index below is in
+/// `b`; the copies are byte loops, cheaper than a `memcpy` call for the
+/// few bytes a double takes.
+#[inline(always)]
+fn emit_digits(digits: &[u8], k: i32, neg: bool, b: &mut [u8; 32], n: &mut usize) {
+    let mut put = |c: u8| {
+        if let Some(slot) = b.get_mut(*n) {
+            *slot = c;
+        }
+        *n += 1;
+    };
     let ndigits = i32::try_from(digits.len()).unwrap_or(0);
     let exp = (k + ndigits - 1).abs();
 
     if k >= 0 && exp < 15 {
-        out.extend_from_slice(digits);
-        out.extend(core::iter::repeat_n(b'0', usize::try_from(k).unwrap_or(0)));
+        for &d in digits {
+            put(d);
+        }
+        for _ in 0..k {
+            put(b'0');
+        }
         /* add a .0 to mark this as a float. */
-        out.extend_from_slice(b".0");
+        put(b'.');
+        put(b'0');
         return;
     }
 
@@ -304,18 +329,24 @@ fn emit_digits(digits: &[u8], k: i32, neg: bool, out: &mut Vec<u8>) {
         let offset = ndigits - k.abs();
         if offset <= 0 {
             /* fp < 1.0 -> write leading zero */
-            out.extend_from_slice(b"0.");
-            out.extend(core::iter::repeat_n(
-                b'0',
-                usize::try_from(-offset).unwrap_or(0),
-            ));
-            out.extend_from_slice(digits);
+            put(b'0');
+            put(b'.');
+            for _ in 0..-offset {
+                put(b'0');
+            }
+            for &d in digits {
+                put(d);
+            }
         } else {
             /* fp > 1.0 */
             let o = usize::try_from(offset).unwrap_or(0).min(digits.len());
-            out.extend_from_slice(&digits[..o]);
-            out.push(b'.');
-            out.extend_from_slice(&digits[o..]);
+            for &d in &digits[..o] {
+                put(d);
+            }
+            put(b'.');
+            for &d in &digits[o..] {
+                put(d);
+            }
         }
         return;
     }
@@ -325,49 +356,56 @@ fn emit_digits(digits: &[u8], k: i32, neg: bool, out: &mut Vec<u8>) {
     let digits = &digits[..keep.min(digits.len())];
     let ndigits = i32::try_from(digits.len()).unwrap_or(0);
     if let Some(first) = digits.first() {
-        out.push(*first);
+        put(*first);
     }
     if digits.len() > 1 {
-        out.push(b'.');
-        out.extend_from_slice(&digits[1..]);
+        put(b'.');
+        for &d in &digits[1..] {
+            put(d);
+        }
     }
-    out.push(b'e');
-    out.push(if k + ndigits - 1 < 0 { b'-' } else { b'+' });
+    put(b'e');
+    put(if k + ndigits - 1 < 0 { b'-' } else { b'+' });
 
     let mut exp = exp;
     let mut cent = 0;
-    let digit = |n: i32| b'0' + u8::try_from(n.rem_euclid(10)).unwrap_or(0);
+    let digit = |v: i32| b'0' + u8::try_from(v.rem_euclid(10)).unwrap_or(0);
     if exp > 99 {
         cent = exp / 100;
-        out.push(digit(cent));
+        put(digit(cent));
         exp -= cent * 100;
     }
     if exp > 9 {
         let dec = exp / 10;
-        out.push(digit(dec));
+        put(digit(dec));
         exp -= dec * 10;
     } else if cent != 0 {
-        out.push(b'0');
+        put(b'0');
     }
-    out.push(digit(exp % 10));
+    put(digit(exp % 10));
 }
 
 /// `d`, finite, as the json gem writes it, appended to `out` (at most 32
 /// bytes; the caller reserved them). A NaN or an infinity is the caller's:
 /// the json gem writes those with `Float#to_s`, or refuses them.
 pub fn write(d: f64, out: &mut Vec<u8>) {
+    let mut b = [0u8; 32];
+    let mut n = 0usize;
     let bits = d.to_bits();
     let neg = bits & SIGNMASK != 0;
     if neg {
-        out.push(b'-');
+        b[0] = b'-';
+        n = 1;
     }
     if d == 0.0 {
-        out.extend_from_slice(b"0.0");
-        return;
+        b[n..n + 3].copy_from_slice(b"0.0");
+        n += 3;
+    } else {
+        let mut digits = [0u8; 18];
+        let (nd, k) = grisu2(bits, &mut digits);
+        emit_digits(&digits[..nd.min(18)], k, neg, &mut b, &mut n);
     }
-    let mut digits = [0u8; 18];
-    let (n, k) = grisu2(bits, &mut digits);
-    emit_digits(&digits[..n.min(18)], k, neg, out);
+    out.extend_from_slice(&b[..n.min(32)]);
 }
 
 #[cfg(test)]
@@ -378,6 +416,39 @@ mod tests {
         let mut v = Vec::new();
         write(d, &mut v);
         String::from_utf8(v).unwrap()
+    }
+
+    /// The C's own multiply, kept to hold the 128-bit one to it.
+    fn multiply_c(a: u64, b: u64) -> u64 {
+        const LOMASK: u64 = 0x0000_0000_FFFF_FFFF;
+        let ah_bl = (a >> 32) * (b & LOMASK);
+        let al_bh = (a & LOMASK) * (b >> 32);
+        let al_bl = (a & LOMASK) * (b & LOMASK);
+        let ah_bh = (a >> 32) * (b >> 32);
+        let mut tmp = (ah_bl & LOMASK) + (al_bh & LOMASK) + (al_bl >> 32);
+        tmp += 1u64 << 31;
+        ah_bh + (ah_bl >> 32) + (al_bh >> 32) + (tmp >> 32)
+    }
+
+    #[test]
+    fn multiply_is_the_cs() {
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..1_000_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let (a, b) = (x | (1 << 63), x.rotate_left(29) | (1 << 63));
+            let fp = super::multiply(super::Fp { frac: a, exp: 0 }, super::Fp { frac: b, exp: 0 });
+            assert_eq!(fp.frac, multiply_c(a, b), "{a:#x} {b:#x}");
+        }
+        for (a, b) in [
+            (u64::MAX, u64::MAX),
+            (1 << 63, 1 << 63),
+            (u64::MAX, 1 << 63),
+        ] {
+            let fp = super::multiply(super::Fp { frac: a, exp: 0 }, super::Fp { frac: b, exp: 0 });
+            assert_eq!(fp.frac, multiply_c(a, b));
+        }
     }
 
     #[test]
@@ -418,5 +489,50 @@ mod tests {
                 "{text}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod speed {
+    /// `cargo test --release --lib fpconv::speed -- --ignored --nocapture`:
+    /// ns per double over canada.json's doubles (`CANADA`), for tuning.
+    #[test]
+    #[ignore]
+    fn ns_per_double() {
+        let Ok(path) = std::env::var("CANADA") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let ds: Vec<f64> = text
+            .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E'))
+            .filter(|t| t.contains('.'))
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        let mut out = Vec::with_capacity(64);
+        let mut best = f64::MAX;
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            for &d in &ds {
+                out.clear();
+                super::write(d, &mut out);
+                std::hint::black_box(&out);
+            }
+            best = best.min(t.elapsed().as_nanos() as f64 / ds.len() as f64);
+        }
+        println!("{} doubles: {:.1} ns each", ds.len(), best);
+        let mut g = f64::MAX;
+        let rounds: usize = std::env::var("ROUNDS")
+            .ok()
+            .and_then(|r| r.parse().ok())
+            .unwrap_or(15);
+        for _ in 0..rounds {
+            let t = std::time::Instant::now();
+            for &d in &ds {
+                let mut digits = [0u8; 18];
+                std::hint::black_box(super::grisu2(d.to_bits(), &mut digits));
+            }
+            g = g.min(t.elapsed().as_nanos() as f64 / ds.len() as f64);
+        }
+        println!("grisu2 alone: {:.1} ns each", g);
     }
 }

@@ -70,8 +70,11 @@ fields read from each), `load` in four Ractors is 4.9 times json's
 gets slower with more Ractors, as they contend for allocation and GC.
 
 A document reads only what it is asked for, so it is the faster way when
-a part is read; making everything (`to_ruby`) is not faster than `parse`,
-and `to_json` from the tape is slower than json's `generate` (0.6x).
+a part is read; making everything (`to_ruby`) is not faster than `parse`.
+`to_json` writes from the tape with no Ruby value made: 1.25 to 1.61
+times json's `generate` of the same data, except on canada.json (0.91),
+where formatting the floats - json's Grisu2, ported, at the C's speed -
+is nearly all the work.
 
 ## What matches the json gem
 
