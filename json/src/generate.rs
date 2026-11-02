@@ -66,6 +66,13 @@ pub struct Generator<'a> {
     out: Vec<u8>,
     depth: u64,
     stack_low: fn() -> bool,
+    /// The tape recorded beside the text, for `Document.new`.
+    rec: Option<crate::tape::Record>,
+}
+
+/// A recorder's refusal, as the generator raises it.
+fn recorded(r: Result<(), crate::tape::ParseError>) -> Result<(), Error> {
+    r.map_err(|e| generator_error(e.0))
 }
 
 impl<'a> Generator<'a> {
@@ -76,11 +83,38 @@ impl<'a> Generator<'a> {
             out,
             depth: opts.depth,
             stack_low: nupur::stack::stack_probe(ruby),
+            rec: None,
         }
+    }
+
+    /// A generator that records a tape of what it writes as well.
+    pub fn recording(ruby: &'a Ruby, opts: &'a Options) -> Generator<'a> {
+        let mut g = Generator::new(ruby, opts, Vec::new());
+        g.rec = Some(crate::tape::Record::new());
+        g
     }
 
     pub fn finish(self) -> Vec<u8> {
         self.out
+    }
+
+    /// The text and the tape [`recording`](Self::recording) made of it.
+    pub fn finish_tape(self) -> Result<crate::tape::Tape, Error> {
+        let Some(rec) = self.rec else {
+            return Err(nupur::rb::error::internal_error(
+                "finish_tape of a generator that did not record",
+            ));
+        };
+        rec.finish(self.out).map_err(|e| generator_error(e.0))
+    }
+
+    /// A scalar's entry, when recording.
+    #[inline(always)]
+    fn note(&mut self, e: crate::tape::Entry) -> Result<(), Error> {
+        match &mut self.rec {
+            Some(r) => recorded(r.push(e)),
+            None => Ok(()),
+        }
     }
 
     /// Room for `n` more bytes, reserved fallibly: `NoMemoryError`, never an
@@ -137,9 +171,18 @@ impl<'a> Generator<'a> {
          * (`RBASIC_CLASS`, as the json gem compares): a subclass's instance,
          * or one with a singleton class, may define its own `to_json`. */
         match v.kind() {
-            Kind::Nil => self.put(b"null"),
-            Kind::True => self.put(b"true"),
-            Kind::False => self.put(b"false"),
+            Kind::Nil => {
+                self.note(crate::tape::Entry::Null)?;
+                self.put(b"null")
+            }
+            Kind::True => {
+                self.note(crate::tape::Entry::True)?;
+                self.put(b"true")
+            }
+            Kind::False => {
+                self.note(crate::tape::Entry::False)?;
+                self.put(b"false")
+            }
             Kind::Fixnum(n) => self.fixnum(n),
             Kind::Bignum(n) => self.bignum(n),
             Kind::Float(f) => self.float(f.to_f64()),
@@ -200,7 +243,14 @@ impl<'a> Generator<'a> {
                 "source sequence is illegal/malformed utf-8 (from to_json)",
             ));
         }
-        self.put(&bytes)
+        let start = self.out.len();
+        self.put(&bytes)?;
+        /* A document must be JSON throughout: what `to_json` answered is
+         * parsed into the tape, and refused if it is not one value. */
+        match &mut self.rec {
+            Some(r) => recorded(r.fragment(&self.out, start, self.stack_low)),
+            None => Ok(()),
+        }
     }
 
     /// `v.to_s`, which must be a String - no `to_str` is called.
@@ -274,12 +324,17 @@ impl<'a> Generator<'a> {
 
     fn fixnum(&mut self, n: Integer) -> Result<(), Error> {
         let mut buf = itoa_buf();
-        let s = itoa(n.to_i64()?, &mut buf);
+        let n = n.to_i64()?;
+        self.note(crate::tape::Entry::Int(n))?;
+        let s = itoa(n, &mut buf);
         self.put(s)
     }
 
     fn bignum(&mut self, n: Integer) -> Result<(), Error> {
         let digits = nupur::string::read_bytes(n.to_decimal(self.ruby)?)?;
+        if let Some(r) = &mut self.rec {
+            recorded(r.big(&digits))?;
+        }
         self.put(&digits)
     }
 
@@ -298,8 +353,16 @@ impl<'a> Generator<'a> {
                     core::str::from_utf8(text).unwrap_or("NaN")
                 )));
             }
+            /* Not JSON, so no document holds it: `allow_nan` is a generate
+             * option alone. */
+            if self.rec.is_some() {
+                return Err(generator_error(
+                    "NaN and the infinities are not allowed in a document",
+                ));
+            }
             return self.put(text);
         }
+        self.note(crate::tape::Entry::Float(d))?;
         self.room(32)?;
         fpconv::write(d, &mut self.out);
         Ok(())
@@ -320,7 +383,13 @@ impl<'a> Generator<'a> {
         };
         if !s.reads_as_utf8_bytes() {
             let text = utf8_text(self.ruby, s)?;
-            return self.escaped(text.as_str().as_bytes(), mode);
+            let before = self.out.len();
+            self.escaped(text.as_str().as_bytes(), mode)?;
+            let after = self.out.len();
+            return match &mut self.rec {
+                Some(r) => recorded(r.string(text.as_str().as_bytes(), before, after)),
+                None => Ok(()),
+            };
         }
         /* Ruby's answer for the String's UTF-8 (its cached coderange, or a
          * scan Ruby then keeps), as the json gem asks it. The coderange is
@@ -340,15 +409,29 @@ impl<'a> Generator<'a> {
         /* Read in place and escaped as it is copied, in one pass: the bytes
          * are lent to a closure that can touch no Ruby (`with_bytes`). */
         let out = &mut self.out;
+        let rec = &mut self.rec;
         #[cfg_attr(
             dylint_lib = "makiri_lints",
             allow(
                 ruby_in_gvl_released_body,
-                reason = "escape.rs imports nothing of Nupur's or Ruby's: it reads bytes and writes bytes"
+                reason = "escape.rs imports nothing of Nupur's or Ruby's, and tape::Record nothing but bytes::find: they read bytes and write bytes"
             )
         )]
-        let written = s.with_bytes(|b| escape::write_quoted(b, mode, out));
-        written.map_err(|()| no_memory())
+        let written = s.with_bytes(|b| -> Result<(), &'static str> {
+            let before = out.len();
+            escape::write_quoted(b, mode, out).map_err(|()| "out of memory")?;
+            match rec {
+                Some(r) => r.string(b, before, out.len()).map_err(|e| e.0),
+                None => Ok(()),
+            }
+        });
+        written.map_err(|e| {
+            if e == "out of memory" {
+                no_memory()
+            } else {
+                generator_error(e)
+            }
+        })
     }
 
     /// `bytes`, UTF-8, as a JSON string.
@@ -363,10 +446,17 @@ impl<'a> Generator<'a> {
     fn array(&mut self, a: RArray) -> Result<(), Error> {
         let opts = self.opts;
         let depth = self.enter()?;
+        let opened = match &mut self.rec {
+            Some(r) => Some(
+                r.open(false, self.out.len())
+                    .map_err(|e| generator_error(e.0))?,
+            ),
+            None => None,
+        };
         if a.is_empty() {
             self.put(b"[]")?;
             self.depth -= 1;
-            return Ok(());
+            return self.closed(opened, 0);
         }
         self.put(b"[")?;
         let nl = !opts.array_nl.is_empty();
@@ -392,19 +482,37 @@ impl<'a> Generator<'a> {
             self.put(&opts.array_nl)?;
             self.put_indent(self.depth)?;
         }
-        self.put(b"]")
+        self.put(b"]")?;
+        self.closed(opened, i)
+    }
+
+    /// A recorded container closed, its `len` children and its bracket
+    /// written.
+    fn closed(&mut self, opened: Option<crate::tape::Opened>, len: usize) -> Result<(), Error> {
+        match (&mut self.rec, opened) {
+            (Some(r), Some(o)) => recorded(r.close(o, len, self.out.len())),
+            _ => Ok(()),
+        }
     }
 
     fn object(&mut self, h: RHash) -> Result<(), Error> {
         let opts = self.opts;
         let depth = self.enter()?;
+        let opened = match &mut self.rec {
+            Some(r) => Some(
+                r.open(true, self.out.len())
+                    .map_err(|e| generator_error(e.0))?,
+            ),
+            None => None,
+        };
         if h.is_empty() {
             self.put(b"{}")?;
             self.depth -= 1;
-            return Ok(());
+            return self.closed(opened, 0);
         }
         self.put(b"{")?;
         let mut first = true;
+        let mut pairs = 0usize;
         let mut kinds = KeyKinds::default();
         /* Walked in place, as the json gem walks it, in either mode: this is
          * `rb_hash_foreach`, the walk `Hash#each` is, so Ruby code a `to_json`
@@ -428,6 +536,7 @@ impl<'a> Generator<'a> {
             if !opts.space.is_empty() {
                 self.put(&opts.space)?;
             }
+            pairs += 1;
             self.value(v)
         })?;
         if kinds.mixed && !opts.allow_duplicate_key {
@@ -438,7 +547,8 @@ impl<'a> Generator<'a> {
             self.put(&opts.object_nl)?;
             self.put_indent(self.depth)?;
         }
-        self.put(b"}")
+        self.put(b"}")?;
+        self.closed(opened, pairs)
     }
 
     /// A key's String. A String's own - a subclass's read as its bytes in

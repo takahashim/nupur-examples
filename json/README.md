@@ -51,6 +51,19 @@ doc.to_json                          # written from the tape: the text JSON.gene
 doc["search_metadata"].raw_json      # the place's text as given, whitespace and number forms kept
 ```
 
+`NupurJSON::Document.new(obj)` makes a document of a Ruby value in the
+one walk that writes it as `NupurJSON.generate` does. The written text
+becomes the source and the tape is recorded beside it, so nothing is
+parsed again, except what a caller's `to_json` answers. That text must be
+one JSON value, or `GeneratorError` is raised. Every container of such a
+document is canonical, so its `to_json` is a single copy. Times in µs:
+
+| corpus | generate | generate, then load | Document.new | its to_json |
+| --- | ---: | ---: | ---: | ---: |
+| twitter | 621 | 1301 | 645 | 15 |
+| citm_catalog | 1447 | 2118 | 1589 | 16 |
+| canada | 7698 | 10746 | 8101 | 84 |
+
 `set` and `delete` answer a new document and leave the receiver as it
 was. A path is a key, an index, or an Array of them, as `dig` takes. `set`
 replaces what the path reaches. It appends when the last step is a key

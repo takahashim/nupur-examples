@@ -294,6 +294,9 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         class.define_method("object?", nupur::method!(doc::is_object, 0))?;
     }
     doc_class.define_method("__to_structs", nupur::method!(doc::to_structs, 2))?;
+    /* `Document.new(obj)`; as a module function, its instance half is
+     * private and answers what the singleton does. */
+    doc_class.define_module_function("new", function!(doc::new, 1))?;
     doc_class.define_method("set", nupur::method!(edit::set, 2))?;
     doc_class.define_method("delete", nupur::method!(edit::delete, 1))?;
     Ok(())

@@ -71,6 +71,14 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     wrap_tape(ruby, tape)
 }
 
+/// `NupurJSON::Document.new(obj)`: a document of a Ruby value, made in the
+/// one walk that writes it as `NupurJSON.generate(obj)` does - the text
+/// becomes the source, with the tape recorded beside it, so nothing is
+/// parsed again (but what a `to_json` of the caller's answers).
+pub fn new(ruby: &Ruby, value: Value) -> Result<Value, Error> {
+    wrap_tape(ruby, crate::edit::value_tape(ruby, value)?)
+}
+
 /// A document over `tape`, its heap reported to the GC.
 pub(crate) fn wrap_tape(ruby: &Ruby, tape: Tape) -> Result<Value, Error> {
     let class = DOC_CLASS.defined(ruby)?;

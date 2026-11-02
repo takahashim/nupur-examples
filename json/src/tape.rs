@@ -129,6 +129,178 @@ impl Tape {
     }
 }
 
+/// A tape made beside the text a generator writes (`Document.new`): each
+/// value is recorded as it is written, so nothing is parsed again. The
+/// text is the source; every container's span is given; and as long as the
+/// generator writes as `to_json` would (no layout, the default escapes),
+/// every container is canonical but one that holds text a `to_json` of the
+/// caller's answered, which is parsed as a fragment.
+pub struct Record {
+    entries: Vec<Entry>,
+    strings: Vec<u8>,
+    spans: Vec<Span>,
+    clean: bool,
+}
+
+/// A container [`Record::open`] began.
+pub struct Opened {
+    at: usize,
+    span: u32,
+    outer: bool,
+    object: bool,
+}
+
+/// A position or length in the text being written, which a document holds
+/// in 32 bits.
+fn pos32(n: usize) -> Result<u32, ParseError> {
+    u32::try_from(n).map_err(|_| ParseError("a document past 4 GiB"))
+}
+
+impl Record {
+    pub fn new() -> Record {
+        Record {
+            entries: Vec::new(),
+            strings: Vec::new(),
+            spans: Vec::new(),
+            clean: true,
+        }
+    }
+
+    pub fn push(&mut self, e: Entry) -> Result<(), ParseError> {
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| ParseError("out of memory"))?;
+        self.entries.push(e);
+        Ok(())
+    }
+
+    /// A Bignum's digits.
+    pub fn big(&mut self, digits: &[u8]) -> Result<(), ParseError> {
+        let (off, len) = self.keep(digits)?;
+        self.push(Entry::Big { off, len })
+    }
+
+    /// A string whose text `raw` was written quoted at `before..after`: in
+    /// place when it was written with no escape, else its bytes kept.
+    pub fn string(&mut self, raw: &[u8], before: usize, after: usize) -> Result<(), ParseError> {
+        if after - before == raw.len() + 2 {
+            let (off, len) = (pos32(before + 1)?, pos32(raw.len())?);
+            return self.push(Entry::Str { off, len });
+        }
+        let (off, len) = self.keep(raw)?;
+        self.push(Entry::Esc { off, len })
+    }
+
+    fn keep(&mut self, bytes: &[u8]) -> Result<(u32, u32), ParseError> {
+        let off = pos32(self.strings.len())?;
+        self.strings
+            .try_reserve(bytes.len())
+            .map_err(|_| ParseError("out of memory"))?;
+        self.strings.extend_from_slice(bytes);
+        Ok((off, pos32(bytes.len())?))
+    }
+
+    /// A container whose bracket is about to be written at `pos`.
+    pub fn open(&mut self, object: bool, pos: usize) -> Result<Opened, ParseError> {
+        let span = pos32(self.spans.len())?;
+        self.spans
+            .try_reserve(1)
+            .map_err(|_| ParseError("out of memory"))?;
+        self.spans.push(Span {
+            start: pos32(pos)?,
+            stop: 0,
+            given: true,
+            canonical: false,
+        });
+        let at = self.entries.len();
+        self.push(if object {
+            Entry::Object {
+                len: 0,
+                end: 0,
+                span,
+            }
+        } else {
+            Entry::Array {
+                len: 0,
+                end: 0,
+                span,
+            }
+        })?;
+        let outer = core::mem::replace(&mut self.clean, true);
+        Ok(Opened {
+            at,
+            span,
+            outer,
+            object,
+        })
+    }
+
+    /// The container `o`, its `len` children written and its closing
+    /// bracket ending at `pos`.
+    pub fn close(&mut self, o: Opened, len: usize, pos: usize) -> Result<(), ParseError> {
+        let (len, end) = (pos32(len)?, pos32(self.entries.len())?);
+        let span = o.span;
+        if let Some(e) = self.entries.get_mut(o.at) {
+            *e = if o.object {
+                Entry::Object { len, end, span }
+            } else {
+                Entry::Array { len, end, span }
+            };
+        }
+        let canonical = self.clean;
+        if let Some(sp) = self.spans.get_mut(span as usize) {
+            sp.stop = pos32(pos)?;
+            sp.canonical = canonical;
+        }
+        self.clean = o.outer && canonical;
+        Ok(())
+    }
+
+    /// Text the generator did not write itself - a `to_json`'s answer, now
+    /// `s[start..]` - parsed into the tape: one value, which must be JSON.
+    pub fn fragment(
+        &mut self,
+        s: &[u8],
+        start: usize,
+        stack_low: fn() -> bool,
+    ) -> Result<(), ParseError> {
+        let mut b = Builder {
+            s,
+            pos: start,
+            entries: core::mem::take(&mut self.entries),
+            strings: core::mem::take(&mut self.strings),
+            spans: core::mem::take(&mut self.spans),
+            clean: true,
+            stack_low,
+        };
+        b.ws();
+        let parsed = b.value(0);
+        b.ws();
+        let whole = b.pos == s.len();
+        self.entries = b.entries;
+        self.strings = b.strings;
+        self.spans = b.spans;
+        self.clean &= b.clean;
+        parsed?;
+        if !whole {
+            return Err(ParseError("unexpected token after the value"));
+        }
+        Ok(())
+    }
+
+    /// The tape, its source the text written.
+    pub fn finish(self, source: Vec<u8>) -> Result<Tape, ParseError> {
+        let len = pos32(source.len())?;
+        Ok(Tape {
+            entries: self.entries,
+            source: std::sync::Arc::new(source),
+            strings: self.strings,
+            spans: self.spans,
+            root: Some((0, len)),
+        })
+    }
+}
+
 pub struct ParseError(pub &'static str);
 
 const MAX_DEPTH: u32 = 10_000;

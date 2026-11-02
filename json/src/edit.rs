@@ -123,13 +123,12 @@ fn appended(tape: &Tape, container: usize, k: Value) -> Result<Change, Error> {
 }
 
 /// `value` as a tape of its own: written as `NupurJSON.generate` writes it,
-/// then parsed.
-fn value_tape(ruby: &Ruby, value: Value) -> Result<Tape, Error> {
+/// the tape recorded as it is written.
+pub(crate) fn value_tape(ruby: &Ruby, value: Value) -> Result<Tape, Error> {
     let opts = crate::generate::Options::default();
-    let mut g = crate::generate::Generator::new(ruby, &opts, Vec::new());
+    let mut g = crate::generate::Generator::recording(ruby, &opts);
     g.value(value)?;
-    let text = g.finish();
-    crate::tape::parse(text, nupur::stack::stack_probe(ruby)).map_err(|e| parser_error(e.0))
+    g.finish_tape()
 }
 
 /// The tape `base` with `change` made in `parent` - the last of
