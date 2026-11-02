@@ -24,8 +24,8 @@ rayon = "1.7"
 nupur = { path = "../makiri/ext/makiri/rust/nupur" }
 zeroize = "1"
 
-# The Makiri lints (`MAKIRI_LINTS_EXTENSION=nupur_argon2 cargo dylint ...`):
-# their allows sit under `cfg_attr(dylint_lib = "makiri_lints", ...)`.
+# The Makiri lints (`NUPUR_LINTS_EXTENSION=nupur_argon2 cargo dylint ...`):
+# their allows sit under `cfg_attr(dylint_lib = "nupur_lints", ...)`.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dylint_lib, values(any()))'] }
 

@@ -132,7 +132,7 @@ pub fn compute(
         .ok_or_else(|| nupur::rb::error::internal_error("nupur_argon2: an unchecked output_len"))?;
     let lanes = params.p_cost();
     #[cfg_attr(
-        dylint_lib = "makiri_lints",
+        dylint_lib = "nupur_lints",
         allow(
             ruby_in_gvl_released_body,
             reason = "lanes_pool builds a rayon pool and the argon2 crate hashes: std threads and arithmetic, nothing of Ruby's or Nupur's"

@@ -28,10 +28,10 @@ Makiri repository), or by a decision that it is the extension's to keep.
 - **`result_large_err` fires on every method.** Nupur's README says to
   copy Makiri's `large-error-threshold = 288` into a consumer's
   `clippy.toml`, as this crate does.
-- **No lints outside Makiri.** `MAKIRI_LINTS_EXTENSION=nupur_argon2 cargo
-  dylint --path ../makiri/ext/makiri/rust/lints/makiri_lints --no-deps`
+- **No lints outside Makiri.** `NUPUR_LINTS_EXTENSION=nupur_argon2 cargo
+  dylint --path ../makiri/ext/makiri/rust/lints/nupur_lints --no-deps`
   runs them over this crate; their allows sit under
-  `cfg_attr(dylint_lib = "makiri_lints", ...)`.
+  `cfg_attr(dylint_lib = "nupur_lints", ...)`.
 - **No way to refuse unknown keywords.** Nupur has `Kwargs::only`, which
   `hash` calls first.
 - **No `ThreadError`.** Nupur's `Builtin` names it now, with `KeyError`,
