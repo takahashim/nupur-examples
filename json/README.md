@@ -48,6 +48,7 @@ doc["statuses"].size                 # => 100
 doc["statuses"].map { |s| s["id"] }  # Enumerable over elements, or [key, value] pairs
 doc["search_metadata"].to_ruby       # the Hashes and Arrays under a place
 doc.to_json                          # written from the tape: the text JSON.generate(to_ruby) writes
+doc["search_metadata"].raw_json      # the place's text as given, whitespace and number forms kept
 ```
 
 A document never changes after `load`, and both classes are shareable
@@ -71,13 +72,26 @@ gets slower with more Ractors, as they contend for allocation and GC.
 
 A document reads only what it is asked for, so it is the faster way when
 a part is read; making everything (`to_ruby`) is not faster than `parse`.
-`to_json` writes from the tape with no Ruby value made. A place of 8,192
-entries or more is written with the GVL released, split across up to
-eight threads (the tape is immutable, so they share it): 1.6 to 2.5 times
-json's `generate` of the same data on twitter, citm_catalog and canada.
-Smaller documents are written on one thread, at 1.2 to 1.6 times json.
-longtext.json gains less from threads (about 1.3 times json), because
-filling a 2.6 MB String costs more than writing its contents.
+`to_json` writes from the tape with no Ruby value made. `load` marks a
+container whose source text is exactly what `to_json` would write: no
+whitespace, no float, no escaped string, no `-0`. Such a container is
+copied whole. Any other place of 8,192 entries or more is written with
+the GVL released, split across up to eight threads (the tape is
+immutable, so they share it). As a share of json's `generate` of the
+same data:
+
+| corpus | from the file | from minified text |
+| --- | ---: | ---: |
+| twitter | 1.74 | 2.18 |
+| citm_catalog | 2.06 | 22.8 |
+| canada | 2.71 | 2.86 |
+| ohai | 1.70 | 14.8 |
+| activitypub | 1.63 | 1.87 |
+| longtext | 8.09 | 8.16 |
+
+The corpus files are pretty-printed, apart from longtext's, so their
+outer containers are written rather than copied. Floats keep canada's
+containers from being copied either way.
 
 ## What matches the json gem
 

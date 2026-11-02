@@ -33,14 +33,31 @@ pub enum Entry {
         off: u32,
         len: u32,
     },
+    /// `span` is the container's index in [`Tape::spans`].
     Array {
         len: u32,
         end: u32,
+        span: u32,
     },
     Object {
         len: u32,
         end: u32,
+        span: u32,
     },
+}
+
+/* A container's third field fits beside the tag: the tape stays 16 bytes
+ * an entry. */
+const _: () = assert!(core::mem::size_of::<Entry>() == 16);
+
+/// Where a container's text lies in the source, from its bracket to the one
+/// past its closing bracket; and whether that text is canonical - exactly
+/// the bytes the tape's writer would write for it, so a writer may copy it.
+#[derive(Clone, Copy, Debug)]
+pub struct Span {
+    pub start: u32,
+    pub stop: u32,
+    pub canonical: bool,
 }
 
 pub struct Tape {
@@ -49,6 +66,10 @@ pub struct Tape {
     pub source: Vec<u8>,
     /// The decoded bytes of the strings that held an escape.
     pub strings: Vec<u8>,
+    /// Every container's [`Span`], in the order they open.
+    pub spans: Vec<Span>,
+    /// The top-level value's text, with no whitespace around it.
+    pub root: (u32, u32),
 }
 
 impl Tape {
@@ -67,8 +88,24 @@ impl Tape {
     /// Bytes the tape holds, for the GC's accounting.
     pub fn heap_size(&self) -> usize {
         self.entries.capacity() * core::mem::size_of::<Entry>()
+            + self.spans.capacity() * core::mem::size_of::<Span>()
             + self.source.capacity()
             + self.strings.capacity()
+    }
+
+    /// The source text of the container entry `e`, if it is one.
+    pub fn span(&self, e: &Entry) -> Option<&Span> {
+        match *e {
+            Entry::Array { span, .. } | Entry::Object { span, .. } => self.spans.get(span as usize),
+            _ => None,
+        }
+    }
+
+    /// The source bytes from `start` to `stop`.
+    pub fn source_text(&self, start: u32, stop: u32) -> &[u8] {
+        self.source
+            .get(start as usize..stop as usize)
+            .unwrap_or_default()
     }
 }
 
@@ -83,26 +120,59 @@ struct Builder<'a> {
     pos: usize,
     entries: Vec<Entry>,
     strings: Vec<u8>,
+    spans: Vec<Span>,
+    /// Whether the container being read is canonical so far.
+    clean: bool,
     stack_low: fn() -> bool,
 }
 
 /// Parse `source` (valid UTF-8, checked by the caller) into a tape, which
 /// keeps it.
 pub fn parse(source: Vec<u8>, stack_low: fn() -> bool) -> Result<Tape, ParseError> {
-    let (entries, strings) = build(&source, stack_low)?;
+    if u32::try_from(source.len()).is_err() {
+        return Err(ParseError("source too long"));
+    }
+    let b = build(&source, stack_low)?;
     Ok(Tape {
-        entries,
+        entries: b.entries,
         source,
-        strings,
+        strings: b.strings,
+        spans: b.spans,
+        root: b.root,
     })
 }
 
-fn build(s: &[u8], stack_low: fn() -> bool) -> Result<(Vec<Entry>, Vec<u8>), ParseError> {
+struct Built {
+    entries: Vec<Entry>,
+    strings: Vec<u8>,
+    spans: Vec<Span>,
+    root: (u32, u32),
+}
+
+/// An offset in the source, which [`parse`] holds under `u32::MAX` bytes.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "parse refuses a source of u32::MAX bytes or more"
+)]
+#[cfg_attr(
+    dylint_lib = "makiri_lints",
+    allow(
+        c_integer_outside_int,
+        reason = "a source offset, under u32::MAX by parse's check"
+    )
+)]
+fn off(i: usize) -> u32 {
+    i as u32
+}
+
+fn build(s: &[u8], stack_low: fn() -> bool) -> Result<Built, ParseError> {
     let mut b = Builder {
         s,
         pos: 0,
         entries: Vec::new(),
         strings: Vec::new(),
+        spans: Vec::new(),
+        clean: true,
         stack_low,
     };
     /* A guess from the size, so most documents never regrow. */
@@ -110,12 +180,19 @@ fn build(s: &[u8], stack_low: fn() -> bool) -> Result<(Vec<Entry>, Vec<u8>), Par
         .try_reserve(s.len() / 6 + 16)
         .map_err(|_| ParseError("out of memory"))?;
     b.ws();
+    let start = b.pos;
     b.value(0)?;
+    let root = (off(start), off(b.pos));
     b.ws();
     if b.pos != s.len() {
         return Err(ParseError("unexpected token at end of stream"));
     }
-    Ok((b.entries, b.strings))
+    Ok(Built {
+        entries: b.entries,
+        strings: b.strings,
+        spans: b.spans,
+        root,
+    })
 }
 
 impl Builder<'_> {
@@ -148,7 +225,36 @@ impl Builder<'_> {
                 _ => break,
             }
         }
+        /* Whitespace skipped makes the container being read other than the
+         * writer's text (outside one, `clean` answers nothing). */
+        self.clean &= i == self.pos;
         self.pos = i;
+    }
+
+    /// Opens a container at the cursor: its span's slot and the outer
+    /// container's cleanness, for [`close`](Self::close).
+    fn open(&mut self) -> Result<(u32, bool), ParseError> {
+        self.spans
+            .try_reserve(1)
+            .map_err(|_| ParseError("out of memory"))?;
+        self.spans.push(Span {
+            start: off(self.pos),
+            stop: 0,
+            canonical: false,
+        });
+        let outer = core::mem::replace(&mut self.clean, true);
+        Ok((off(self.spans.len() - 1), outer))
+    }
+
+    /// Closes the container [`open`](Self::open) began, the cursor past its
+    /// closing bracket: an outer container is canonical only if this is.
+    fn close(&mut self, span: u32, outer: bool) {
+        let canonical = self.clean;
+        if let Some(sp) = self.spans.get_mut(span as usize) {
+            sp.stop = off(self.pos);
+            sp.canonical = canonical;
+        }
+        self.clean = outer && canonical;
     }
 
     fn push(&mut self, e: Entry) -> Result<usize, ParseError> {
@@ -193,8 +299,13 @@ impl Builder<'_> {
 
     fn array(&mut self, depth: u32) -> Result<(), ParseError> {
         self.enter(depth)?;
+        let (span, outer) = self.open()?;
         self.pos += 1;
-        let at = self.push(Entry::Array { len: 0, end: 0 })?;
+        let at = self.push(Entry::Array {
+            len: 0,
+            end: 0,
+            span,
+        })?;
         let mut len: u32 = 0;
         self.ws();
         if self.peek() == Some(b']') {
@@ -216,14 +327,20 @@ impl Builder<'_> {
             }
         }
         let end = self.entries.len() as u32;
-        self.entries[at] = Entry::Array { len, end };
+        self.entries[at] = Entry::Array { len, end, span };
+        self.close(span, outer);
         Ok(())
     }
 
     fn object(&mut self, depth: u32) -> Result<(), ParseError> {
         self.enter(depth)?;
+        let (span, outer) = self.open()?;
         self.pos += 1;
-        let at = self.push(Entry::Object { len: 0, end: 0 })?;
+        let at = self.push(Entry::Object {
+            len: 0,
+            end: 0,
+            span,
+        })?;
         let mut len: u32 = 0;
         self.ws();
         if self.peek() == Some(b'}') {
@@ -256,7 +373,8 @@ impl Builder<'_> {
             }
         }
         let end = self.entries.len() as u32;
-        self.entries[at] = Entry::Object { len, end };
+        self.entries[at] = Entry::Object { len, end, span };
+        self.close(span, outer);
         Ok(())
     }
 
@@ -316,6 +434,7 @@ impl Builder<'_> {
             }
         }
         self.pos = i;
+        self.clean = false;
         Ok(Entry::Esc {
             off: off as u32,
             len: (out.len() - off) as u32,
@@ -379,6 +498,8 @@ impl Builder<'_> {
         if integer {
             if nd <= 18 {
                 let n = mantissa as i64;
+                /* "-0" is written "0". */
+                self.clean &= !(negative && n == 0);
                 return self
                     .push(Entry::Int(if negative { -n } else { n }))
                     .map(|_| ());
@@ -414,6 +535,8 @@ impl Builder<'_> {
         } else {
             crate::eisel_lemire::s2d(exponent, mantissa, negative)
         };
+        /* A float is written in json's shortest form, whatever its text. */
+        self.clean = false;
         self.push(Entry::Float(d)).map(|_| ())
     }
 }
@@ -494,7 +617,56 @@ fn unicode(s: &[u8], i: usize) -> Result<(char, usize), ParseError> {
 
 #[cfg(test)]
 mod tests {
-    use super::digits_swar;
+    use super::{digits_swar, parse, Entry};
+
+    /// Each container's text and whether it is canonical, in tape order.
+    fn spans(text: &str) -> Vec<(String, bool)> {
+        let tape = parse(text.as_bytes().to_vec(), || false).ok().unwrap();
+        tape.entries
+            .iter()
+            .filter_map(|e| tape.span(e))
+            .map(|sp| {
+                let t = std::str::from_utf8(tape.source_text(sp.start, sp.stop)).unwrap();
+                (t.to_owned(), sp.canonical)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spans_cover_each_container_and_say_when_it_is_canonical() {
+        let c = |t: &str, k: bool| (t.to_owned(), k);
+        assert_eq!(
+            spans(r#"[1,"a",[true,null],{}]"#),
+            [
+                c(r#"[1,"a",[true,null],{}]"#, true),
+                c("[true,null]", true),
+                c("{}", true),
+            ]
+        );
+        /* Whitespace, a float, an escape or "-0" spoils the container that
+         * holds it and every one around it, never a sibling. */
+        for (text, inner) in [
+            (r#"{"a":[1, 2],"b":[3]}"#, "[1, 2]"),
+            (r#"{"a":[1.5],"b":[3]}"#, "[1.5]"),
+            (r#"{"a":["\n"],"b":[3]}"#, r#"["\n"]"#),
+            (r#"{"a":[-0],"b":[3]}"#, "[-0]"),
+            (r#"{"a":[ ],"b":[3]}"#, "[ ]"),
+        ] {
+            assert_eq!(
+                spans(text),
+                [c(text, false), c(inner, false), c("[3]", true)],
+                "{text}"
+            );
+        }
+        assert_eq!(spans(r#"{"\u0041":1}"#), [c(r#"{"\u0041":1}"#, false)]);
+        assert_eq!(
+            spans("[-1,0,12345678901234567890]"),
+            [c("[-1,0,12345678901234567890]", true)]
+        );
+        let tape = parse(b" \n [1] \t".to_vec(), || false).ok().unwrap();
+        assert_eq!(tape.root, (3, 6));
+        assert!(matches!(tape.entries[0], Entry::Array { span: 0, .. }));
+    }
 
     #[test]
     fn swar_digits_match_one_at_a_time() {

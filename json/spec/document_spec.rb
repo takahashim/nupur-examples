@@ -88,6 +88,53 @@ RSpec.describe "NupurJSON.load" do
     end
   end
 
+  it "copies canonical text whole, and the copy is json's own text" do
+    rng = Random.new(13)
+    plain = lambda do |depth|
+      case depth.zero? ? rng.rand(4) : rng.rand(6)
+      when 0 then rng.rand(-10**25..10**25)
+      when 1 then ["", "a", "é😀", "x/y", " "].sample(random: rng)
+      when 2 then [true, false, nil].sample(random: rng)
+      when 3 then rng.rand(-1000..1000)
+      when 4 then Array.new(rng.rand(4)) { plain.(depth - 1) }
+      else Array.new(rng.rand(4)) { |i| ["k#{i}", plain.(depth - 1)] }.to_h
+      end
+    end
+    2_000.times do
+      v = [plain.(4), { "f" => 1.5, "e" => "a\nb", "z" => -0, "p" => [plain.(3)] }, plain.(3)]
+      text = JSON.generate(v)
+      expect(NupurJSON.load(text).to_json).to eq(text)
+      expect(NupurJSON.load(JSON.pretty_generate(v)).to_json).to eq(text)
+      expect(NupurJSON.load(text)[1]["p"].to_json).to eq(JSON.generate(v[1]["p"]))
+    end
+    # Text that parses to what json writes otherwise is never copied.
+    ['[-0]', '[1.0]', '[1e2]', '["\\u0041"]', '["\\/"]', '[ 1]', "{\"a\":[1,\n2]}"].each do |src|
+      expect(NupurJSON.load(src).to_json).to eq(JSON.generate(JSON.parse(src))), src
+    end
+    # Canonical runs beside a float, across threads.
+    rows = Array.new(20_000) { |i| i.zero? ? [0.5] : [i, "s#{i}", { "k" => [i] }] }
+    expect(NupurJSON.load(JSON.generate(rows)).to_json).to eq(JSON.generate(rows))
+  end
+
+  it "answers a place's text as given, by raw_json" do
+    src = " \n{\"a\" : [ 1.0, \"\\u0041\", -0 ],\n \"b\":{\"c\":{}}, \"n\": 1e2 } \t"
+    d = NupurJSON.load(src)
+    expect(d.raw_json).to eq(src.strip)
+    expect(d["a"].raw_json).to eq('[ 1.0, "\\u0041", -0 ]')
+    expect(d["b"].raw_json).to eq('{"c":{}}')
+    expect(d["b"]["c"].raw_json).to eq("{}")
+    expect(d.raw_json.encoding).to eq(Encoding::UTF_8)
+    expect(NupurJSON.load(" 12.50 ").raw_json).to eq("12.50")
+    expect(NupurJSON.load('"\\u00e9"').raw_json).to eq('"\\u00e9"')
+    rng = Random.new(14)
+    200.times do
+      v = RandomValue.value(rng)
+      text = JSON.pretty_generate([v])
+      expect(NupurJSON.load(text).raw_json).to eq(text)
+      expect(JSON.parse(NupurJSON.load(text)[0].raw_json)).to eq(JSON.parse(text)[0]) if v.is_a?(Array) || v.is_a?(Hash)
+    end
+  end
+
   it "keeps the document alive while a Node is held" do
     node = NupurJSON.load('{"a":{"b":[1,2,3]}}')["a"]["b"]
     GC.start(full_mark: true, immediate_sweep: true)

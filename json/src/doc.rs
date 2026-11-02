@@ -282,11 +282,36 @@ pub fn each(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     Ok(this)
 }
 
+/// `#raw_json`: this place's text as it was given - its whitespace, number
+/// forms and escapes kept - with none around it.
+pub fn raw_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
+    let (doc, _, at) = resolve(this)?;
+    let tape: &Tape = &doc.data().tape;
+    let (start, stop) = if at == 0 {
+        tape.root
+    } else {
+        let sp = tape.entries.get(at).and_then(|e| tape.span(e));
+        let sp =
+            sp.ok_or_else(|| nupur::rb::error::internal_error("a Node that is not a container"))?;
+        (sp.start, sp.stop)
+    };
+    Ok(nupur::string::utf8_str(ruby, tape.source_text(start, stop))?.as_value())
+}
+
 /// `#to_json`: this place as compact JSON, written from the tape with no
 /// Ruby value made - the text `NupurJSON.generate(to_ruby)` writes.
 pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     let (doc, _, at) = resolve(this)?;
     let tape: &Tape = &doc.data().tape;
+    /* A canonical place is its own source text, copied once. */
+    if let Some(sp) = tape
+        .entries
+        .get(at)
+        .and_then(|e| tape.span(e))
+        .filter(|sp| sp.canonical)
+    {
+        return Ok(nupur::string::utf8_str(ruby, tape.source_text(sp.start, sp.stop))?.as_value());
+    }
     let size = skip(tape, at) - at;
     let parts = if size < PARALLEL_ENTRIES {
         write_parts(tape, at, 1)
@@ -311,7 +336,10 @@ pub fn to_json(ruby: &Ruby, this: Value) -> Result<Value, Error> {
     }
     .map_err(|()| no_memory())?;
     let total = parts.iter().map(Vec::len).sum();
-    Ok(nupur::string::utf8_str_from_slices(ruby, parts.iter().map(Vec::as_slice), total)?.as_value())
+    Ok(
+        nupur::string::utf8_str_from_slices(ruby, parts.iter().map(Vec::as_slice), total)?
+            .as_value(),
+    )
 }
 
 /// A subtree of this many entries is written with the GVL released, by
@@ -326,7 +354,8 @@ const MAX_THREADS: usize = 8;
 fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, ()> {
     let one = |at| -> Result<Vec<Vec<u8>>, ()> {
         let mut out = Vec::new();
-        out.try_reserve(tape.source.len().min(1 << 20)).map_err(|_| ())?;
+        out.try_reserve(tape.source.len().min(1 << 20))
+            .map_err(|_| ())?;
         write_json(tape, at, &mut out)?;
         Ok(vec![out])
     };
@@ -352,7 +381,10 @@ fn write_parts(tape: &Tape, at: usize, threads: usize) -> Result<Vec<Vec<u8>>, (
     let (mut from, mut acc) = (0usize, 0usize);
     for (n, &(start, end)) in children.iter().enumerate() {
         acc += end - start;
-        if acc * threads >= total * (runs.len() + 1) && n + 1 < children.len() && runs.len() + 1 < threads {
+        if acc * threads >= total * (runs.len() + 1)
+            && n + 1 < children.len()
+            && runs.len() + 1 < threads
+        {
             runs.push((from, n + 1));
             from = n + 1;
         }
@@ -407,8 +439,10 @@ fn heavy(tape: &Tape, at: usize, threads: usize) -> Option<usize> {
     /* [`write_holed`] recurses down to the split: a few levels, not the
      * tape's 10,000. */
     for _ in 0..MAX_SPLIT_DEPTH {
-        if !matches!(tape.entries.get(c), Some(Entry::Array { .. } | Entry::Object { .. })) {
-            return None;
+        /* A canonical container is copied whole, faster than threads. */
+        match tape.entries.get(c) {
+            Some(e @ (Entry::Array { .. } | Entry::Object { .. })) if !tape.span(e)?.canonical => {}
+            _ => return None,
         }
         let (children, object) = children_of(tape, c).ok()?;
         let total = skip(tape, c) - c - 1;
@@ -444,7 +478,11 @@ fn children_of(tape: &Tape, c: usize) -> Result<(Vec<(usize, usize)>, bool), ()>
     let mut i = c + 1;
     for _ in 0..len {
         let start = i;
-        i = if object { skip(tape, skip(tape, i)) } else { skip(tape, i) };
+        i = if object {
+            skip(tape, skip(tape, i))
+        } else {
+            skip(tape, i)
+        };
         out.push((start, i));
     }
     Ok((out, object))
@@ -468,10 +506,12 @@ fn write_holed(
     suffix: &mut Vec<u8>,
     hole: &mut Hole,
 ) -> Result<usize, ()> {
-    let Some(&e) = tape.entries.get(i) else { return Err(()) };
+    let Some(&e) = tape.entries.get(i) else {
+        return Err(());
+    };
     let (len, end, open, close, object) = match e {
-        Entry::Array { len, end } => (len, end, b'[', b']', false),
-        Entry::Object { len, end } => (len, end, b'{', b'}', true),
+        Entry::Array { len, end, .. } => (len, end, b'[', b']', false),
+        Entry::Object { len, end, .. } => (len, end, b'{', b'}', true),
         _ => {
             let out = if hole.after { suffix } else { prefix };
             return write_json(tape, i, out);
@@ -488,20 +528,45 @@ fn write_holed(
         push(suffix, close)?;
         return Ok(end as usize);
     }
-    push(if hole.after { &mut *suffix } else { &mut *prefix }, open)?;
+    push(
+        if hole.after {
+            &mut *suffix
+        } else {
+            &mut *prefix
+        },
+        open,
+    )?;
     let mut k = i + 1;
     for n in 0..len {
         if n > 0 {
-            push(if hole.after { &mut *suffix } else { &mut *prefix }, b',')?;
+            push(
+                if hole.after {
+                    &mut *suffix
+                } else {
+                    &mut *prefix
+                },
+                b',',
+            )?;
         }
         if object {
-            let out = if hole.after { &mut *suffix } else { &mut *prefix };
+            let out = if hole.after {
+                &mut *suffix
+            } else {
+                &mut *prefix
+            };
             k = write_json(tape, k, out)?;
             push(out, b':')?;
         }
         k = write_holed(tape, k, prefix, suffix, hole)?;
     }
-    push(if hole.after { &mut *suffix } else { &mut *prefix }, close)?;
+    push(
+        if hole.after {
+            &mut *suffix
+        } else {
+            &mut *prefix
+        },
+        close,
+    )?;
     Ok(end as usize)
 }
 
@@ -529,13 +594,33 @@ fn write_json(tape: &Tape, i: usize, out: &mut Vec<u8>) -> Result<usize, ()> {
         /* The separator before this child of the container open above. */
         if let Some(top) = open.last_mut() {
             if top.written > 0 {
-                put(out, if top.object && top.written % 2 == 1 { b':' } else { b',' })?;
+                put(
+                    out,
+                    if top.object && top.written % 2 == 1 {
+                        b':'
+                    } else {
+                        b','
+                    },
+                )?;
             }
             top.written += 1;
         }
-        let Some(&e) = tape.entries.get(k) else { return Err(()) };
+        let Some(&e) = tape.entries.get(k) else {
+            return Err(());
+        };
         k += 1;
         match e {
+            /* Canonical text is what this walk would write: copied whole. */
+            Entry::Array { end, .. } | Entry::Object { end, .. }
+                if tape.span(&e).is_some_and(|sp| sp.canonical) =>
+            {
+                let text = tape
+                    .span(&e)
+                    .map_or(&[][..], |sp| tape.source_text(sp.start, sp.stop));
+                out.try_reserve(text.len()).map_err(|_| ())?;
+                out.extend_from_slice(text);
+                k = end as usize;
+            }
             Entry::Array { len, .. } | Entry::Object { len, .. } => {
                 let object = matches!(e, Entry::Object { .. });
                 put(out, if object { b'{' } else { b'[' })?;
@@ -677,8 +762,8 @@ impl<'a> Build<'a> {
                 nupur::string::utf8_str(ruby, self.tape.text(&e))?.as_value(),
                 i + 1,
             ),
-            Entry::Array { len, end } => (self.array(i + 1, len as usize)?, end as usize),
-            Entry::Object { len, end } => (self.object(i + 1, len as usize)?, end as usize),
+            Entry::Array { len, end, .. } => (self.array(i + 1, len as usize)?, end as usize),
+            Entry::Object { len, end, .. } => (self.object(i + 1, len as usize)?, end as usize),
         })
     }
 
@@ -822,7 +907,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
     let mut i = at + 1;
     let mut vals = [ruby.qnil(); 64];
     for _ in 0..len {
-        let Some(&Entry::Object { len: olen, end }) = tape.entries.get(i) else {
+        let Some(&Entry::Object { len: olen, end, .. }) = tape.entries.get(i) else {
             return Err(nupur::rb::error::arg_error("an element is not an object"));
         };
         for v in vals.iter_mut() {

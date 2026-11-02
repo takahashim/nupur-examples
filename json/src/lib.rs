@@ -284,6 +284,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
         class.define_method("dig", nupur::method!(doc::dig, -1))?;
         class.define_method("to_ruby", nupur::method!(doc::to_ruby, 0))?;
         class.define_method("to_json", nupur::method!(doc::to_json, 0))?;
+        class.define_method("raw_json", nupur::method!(doc::raw_json, 0))?;
         class.define_method("size", nupur::method!(doc::size, 0))?;
         class.define_method("keys", nupur::method!(doc::keys, 0))?;
         class.define_method("each", nupur::method!(doc::each, 0))?;
