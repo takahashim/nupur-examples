@@ -1,0 +1,40 @@
+# frozen_string_literal: true
+
+require "fileutils"
+
+ROOT = __dir__
+# Per Ruby, as rake-compiler keys its own: a Makefile is written for one.
+BUILD = File.join(ROOT, "tmp", RUBY_VERSION)
+
+desc "Build the extension into tmp/"
+task :compile do
+  FileUtils.mkdir_p(BUILD)
+  Dir.chdir(BUILD) do
+    extconf = File.join(ROOT, "extconf.rb")
+    if !File.exist?("Makefile") || File.mtime(extconf) > File.mtime("Makefile")
+      sh FileUtils::RUBY, extconf
+    end
+    sh "make"
+  end
+end
+
+desc "Run the specs against the built extension"
+task spec: :compile do
+  sh FileUtils::RUBY, "-S", "rspec", "-I", BUILD, File.join(ROOT, "spec")
+end
+
+desc "The export gate: only Init_nupur_argon2 and ruby_abi_version may be exported"
+task symbols: :compile do
+  lib = Dir[File.join(BUILD, "nupur_argon2.{bundle,so}")].first or abort "no extension built"
+  exported =
+    if RUBY_PLATFORM.include?("darwin")
+      `nm -gU #{lib}`.lines.map { |l| l.split.last.sub(/\A_/, "") }
+    else
+      `nm -D --defined-only #{lib}`.lines.map { |l| l.split.last }
+    end
+  extra = exported - %w[Init_nupur_argon2 ruby_abi_version]
+  abort "unexpected exports: #{extra.join(', ')}" unless extra.empty?
+  puts "exports: #{exported.sort.join(', ')}"
+end
+
+task default: :spec

@@ -1,0 +1,33 @@
+# An Argon2id extension written on Nupur alone, outside Makiri: the first
+# trial of the layer as something independent. A workspace of its own, as
+# Nupur's own test extension (`nupur/test/ext`) is.
+[package]
+name = "nupur_argon2"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.95"
+publish = false
+description = "Argon2id for Ruby, written on Nupur"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+argon2 = { version = "0.6", features = ["zeroize"] }
+getrandom = "0.4"
+# The binding layer, from a Makiri checkout beside this repository. A git
+# dependency with a `rev` replaces this once the trial settles.
+nupur = { path = "../makiri/ext/makiri/rust/nupur" }
+zeroize = "1"
+
+[workspace]
+
+# As Nupur's test extension: a panic reaches Ruby as an exception, never
+# an abort. Overflow checks stay on in release, as Makiri keeps them.
+[profile.release]
+panic = "unwind"
+overflow-checks = true
+
+[profile.dev]
+panic = "unwind"
