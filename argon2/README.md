@@ -17,21 +17,43 @@ NupurArgon2.hash("hunter2", salt: salt_bytes, m_cost: 65_536, t_cost: 3, p_cost:
 ```
 
 Costs default to the argon2 crate's (19 MiB, 2 passes, 1 lane, 32 bytes).
-`m_cost` is capped at 1 GiB, and the memory is reserved fallibly, so an
-allocation that fails is `NoMemoryError`, not an abort. Nothing is
-converted: a password or salt must be a String (any encoding, read as
-bytes), a cost an Integer. A malformed or non-argon2id PHC string is
-`NupurArgon2::Error`; a bug is `NupurArgon2::InternalError`, which a bare
-`rescue` does not catch.
+Once a hash runs it cannot be interrupted: the argon2 crate has no point
+to stop at, and `Timeout` or `Thread#kill` take effect only when it
+returns. What bounds a call is its caps, checked before any memory is
+reserved, for `hash`'s keywords and for the costs a PHC string given to
+`verify` asks for alike:
+
+- `m_cost` at most 1 GiB;
+- `m_cost * t_cost` at most 2^24 KiB-passes (1 GiB sixteen times, about
+  five seconds of one core);
+- `p_cost` at most 64.
+
+The memory is reserved fallibly, so an allocation that fails is
+`NoMemoryError`, not an abort. A salt must be 8 to 48 bytes and
+`output_len` 10 to 64, the lengths a PHC string holds. Both are checked
+before the work, as is a PHC string's own length (at most 512 bytes).
+
+Nothing is converted: a password or salt must be a String (any encoding,
+read as bytes), a cost an Integer. An unknown keyword, a cost out of
+range, or one past a cap is `ArgumentError`. A malformed or
+non-argon2id PHC string, or one past the caps, is `NupurArgon2::Error`.
+A failure of the system's is another class, so that
+`rescue NupurArgon2::Error` around `verify` cannot read it as a wrong
+password: `ThreadError` when the lanes' threads cannot start, and
+`RuntimeError` when the random source gives no salt. A bug is
+`NupurArgon2::InternalError`, which a bare `rescue` does not catch.
 
 Lanes (`p_cost`) are computed in parallel, as the C reference
 implementation computes them. Each call makes its own rayon pool, with one
-thread per lane up to the number of CPUs, and drops it when the call
-returns. Rayon's global pool is never made. That pool would live for the
-whole process, and a process that forks after making it (Puma, Unicorn)
-leaves the child with a pool whose threads it does not have: the next
-hash in the child hangs. The specs check both: no thread outlives a call,
-and a forked child hashes.
+thread per lane up to the number of CPUs, with the GVL released, and drops
+it when the call returns. Rayon's global pool is never made. That pool
+would live for the whole process, and a process that forks after making it
+(Puma, Unicorn) leaves the child with a pool whose threads it does not
+have: the next hash in the child hangs. A call's own pool is never used
+again, so a fork at any moment leaves nothing to hang on. Its threads exit
+shortly after the call returns, not before: rayon does not wait for them.
+The specs check that a forked child hashes, and that the threads are gone
+soon after.
 
 Against the C reference implementation (the argon2id gem 0.10.0; Apple M2,
 Ruby 3.4.9, median of five; the machine was under load, so read these as

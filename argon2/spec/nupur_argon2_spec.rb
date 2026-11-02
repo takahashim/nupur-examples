@@ -6,6 +6,14 @@ RSpec.describe NupurArgon2 do
   # Small costs: the specs check the layer, not the hash's strength.
   let(:fast) { { m_cost: 64, t_cost: 1, p_cost: 1 } }
 
+  # Each refused before any memory is reserved or work done: the costs
+  # here would take seconds and a GiB if they were computed first.
+  def refused_at_once(error, message, &call)
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    expect(&call).to raise_error(error, message)
+    expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0).to be < 0.5
+  end
+
   describe ".hash" do
     it "answers a PHC string that verifies" do
       phc = NupurArgon2.hash("hunter2", **fast)
@@ -62,13 +70,43 @@ RSpec.describe NupurArgon2 do
       expect { NupurArgon2.hash("pw", m_cost: 1, t_cost: 1, p_cost: 1) }
         .to raise_error(ArgumentError, /memory/i)
       expect { NupurArgon2.hash("pw", salt: "short", **fast) }
-        .to raise_error(NupurArgon2::Error, /salt/i)
+        .to raise_error(ArgumentError, /salt must be 8\.\.=48 bytes/)
       expect { NupurArgon2.hash("pw", output_len: 65, **fast) }
         .to raise_error(ArgumentError, /output_len/)
       expect { NupurArgon2.hash("pw", m_cost: 2**32, **fast.reject { |k, _| k == :m_cost }) }
         .to raise_error(ArgumentError, /out of range/)
       expect { NupurArgon2.hash("pw", m_cost: 2**30) }
         .to raise_error(ArgumentError, /cap/)
+    end
+
+    it "refuses an output or salt length a PHC string cannot hold, before the work" do
+      big = { m_cost: 1 << 20, t_cost: 16 }
+      [4, 9, 65].each do |n|
+        refused_at_once(ArgumentError, /output_len must be 10\.\.=64/) { NupurArgon2.hash("pw", output_len: n, **big) }
+      end
+      [7, 49].each do |n|
+        refused_at_once(ArgumentError, /salt must be 8\.\.=48/) { NupurArgon2.hash("pw", salt: "s" * n, **big) }
+      end
+      expect(NupurArgon2.hash("pw", salt: "s" * 48, output_len: 10, **fast)).to start_with("$argon2id$")
+    end
+
+    it "refuses an unknown keyword rather than ignore it" do
+      expect { NupurArgon2.hash("pw", mcost: 262_144) }.to raise_error(ArgumentError, /unknown keyword: :mcost/)
+      expect { NupurArgon2.hash("pw", **{ "m_cost" => 64 }) }.to raise_error(ArgumentError, /unknown keyword/)
+    end
+
+    it "answers every out-of-range Integer as ArgumentError" do
+      [-1, 2**32, 2**64, -(2**64)].each do |n|
+        expect { NupurArgon2.hash("pw", m_cost: n) }.to raise_error(ArgumentError, /m_cost is out of range/)
+        expect { NupurArgon2.hash("pw", t_cost: n) }.to raise_error(ArgumentError, /t_cost is out of range/)
+        expect { NupurArgon2.hash("pw", output_len: n, **fast) }.to raise_error(ArgumentError, /output_len/)
+      end
+    end
+
+    it "caps the work, so no call runs for longer than the cap allows" do
+      refused_at_once(ArgumentError, /m_cost \* t_cost .* cap/) { NupurArgon2.hash("pw", m_cost: 1 << 20, t_cost: 17) }
+      refused_at_once(ArgumentError, /m_cost \* t_cost .* cap/) { NupurArgon2.hash("pw", m_cost: 64, t_cost: 2**31) }
+      refused_at_once(ArgumentError, /p_cost .* cap of 64/) { NupurArgon2.hash("pw", m_cost: 1024, t_cost: 1, p_cost: 65) }
     end
 
     it "takes exactly one positional argument" do
@@ -85,6 +123,23 @@ RSpec.describe NupurArgon2 do
       expect { NupurArgon2.verify("pw", "") }.to raise_error(NupurArgon2::Error)
       expect { NupurArgon2.verify("pw", "$argon2id$v=19$m=64,t=1,p=1$c29tZXNhbHQ") }
         .to raise_error(NupurArgon2::Error, /no hash/)
+    end
+
+    it "refuses a hash string that asks for more work than the cap, before the work" do
+      salt_hash = "c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc"
+      refused_at_once(NupurArgon2::Error, /m_cost \* t_cost .* cap/) do
+        NupurArgon2.verify("pw", "$argon2id$v=19$m=1048576,t=4294967295,p=1$#{salt_hash}")
+      end
+      refused_at_once(NupurArgon2::Error, /m_cost .* cap of 1 GiB/) do
+        NupurArgon2.verify("pw", "$argon2id$v=19$m=2097152,t=1,p=1$#{salt_hash}")
+      end
+      refused_at_once(NupurArgon2::Error, /p_cost .* cap/) do
+        NupurArgon2.verify("pw", "$argon2id$v=19$m=65536,t=1,p=65$#{salt_hash}")
+      end
+    end
+
+    it "refuses an over-long hash string before copying it" do
+      refused_at_once(NupurArgon2::Error, /at most 512 bytes/) { NupurArgon2.verify("pw", "$" * 50_000_000) }
     end
 
     it "refuses a PHC string with a NUL" do

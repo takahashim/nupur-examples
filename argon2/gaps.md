@@ -19,10 +19,10 @@ Makiri repository), or by a decision that it is the extension's to keep.
   and checks UTF-8; for bytes as they are there is only the two-step
   `len()` + `append_to` over a reserved `Vec`, which every extension would
   write the same way (`copy_bytes` here).
-- **No lints outside Makiri.** The rules the types do not carry
-  (`ruby_value_on_heap`, `ruby_in_gvl_released_body`, `runs_callers_ruby`,
-  `unguarded_no_unwind_site`) are `makiri_lints`, whose `paths::EXTENSION`
-  is `"makiri"`. This crate is checked by review only.
+- **No way to refuse unknown keywords.** `Kwargs::value` is a plain
+  lookup, so a misspelt keyword (`mcost:`) is ignored and its default
+  used. The extension walks the keyword Hash itself (`only_keywords`);
+  Nupur could offer that check, as Ruby does for a method's own keywords.
 
 - **`result_large_err` fires on every method.** `rb::Error` is 280 bytes by
   design (its message is inline), so a consumer's `cargo clippy -D warnings`
@@ -32,4 +32,7 @@ Makiri repository), or by a decision that it is the extension's to keep.
 
 ## Closed
 
-(none yet)
+- **No lints outside Makiri.** `MAKIRI_LINTS_EXTENSION=nupur_argon2 cargo
+  dylint --path ../makiri/ext/makiri/rust/lints/makiri_lints --no-deps`
+  runs them over this crate; their allows sit under
+  `cfg_attr(dylint_lib = "makiri_lints", ...)`.
