@@ -100,6 +100,30 @@ fn blocks_for(params: &Params) -> Result<Zeroizing<Vec<Block>>, Error> {
     Ok(Zeroizing::new(v))
 }
 
+/* ---- lanes ---- */
+
+/// A rayon pool for one call's `lanes`: a thread a lane, up to the CPUs
+/// there are. Made per call and dropped after it, because the argon2
+/// crate's `parallel` runs its lanes on whatever pool it is installed in,
+/// and outside one on rayon's global pool - which would live for the
+/// process, threads made before a `fork` (Puma, Unicorn) that the child
+/// does not have. A pool of this call's own leaves nothing behind; its
+/// threads cost some tens of microseconds against a hash's milliseconds.
+fn lanes_pool(lanes: u32) -> Result<rayon::ThreadPool, Error> {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = usize::try_from(lanes).unwrap_or(usize::MAX).clamp(1, cpus);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("nupur-argon2-{i}"))
+        .build()
+        .map_err(|e| {
+            Error::new(
+                &ERROR,
+                format_args!("could not start the lanes' threads: {e}"),
+            )
+        })
+}
+
 /* ---- the methods ---- */
 
 /// `hash(password, salt: nil, m_cost:, t_cost:, p_cost:, output_len:)`.
@@ -134,23 +158,27 @@ fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let params = Params::new(m_cost, t_cost, p_cost, Some(output_len))
         .map_err(|e| rb::error::arg_error(format_args!("{e}")))?;
     let mut blocks = blocks_for(&params)?;
+    let pool = lanes_pool(params.p_cost())?;
 
-    /* The work, with the GVL released: copies and plain data only. */
-    let phc = nupur::gvl::without_gvl(ruby, move || -> argon2::password_hash::Result<String> {
-        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
-        let mut out = Zeroizing::new([0u8; Output::MAX_LENGTH]);
-        let out = out
-            .get_mut(..output_len)
-            .ok_or(argon2::Error::OutputTooLong)?;
-        argon.hash_password_into_with_memory(&password, &salt, out, blocks.as_mut_slice())?;
-        let hash = PasswordHash {
-            algorithm: ARGON2ID_IDENT,
-            version: Some(Version::V0x13.into()),
-            params: ParamsString::try_from(&params)?,
-            salt: Some(Salt::new(&salt)?),
-            hash: Some(Output::new(out)?),
-        };
-        Ok(hash.to_string())
+    /* The work, with the GVL released: copies and plain data only, on
+     * this call's own pool. */
+    let phc = nupur::gvl::without_gvl(ruby, move || {
+        pool.install(|| -> argon2::password_hash::Result<String> {
+            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+            let mut out = Zeroizing::new([0u8; Output::MAX_LENGTH]);
+            let out = out
+                .get_mut(..output_len)
+                .ok_or(argon2::Error::OutputTooLong)?;
+            argon.hash_password_into_with_memory(&password, &salt, out, blocks.as_mut_slice())?;
+            let hash = PasswordHash {
+                algorithm: ARGON2ID_IDENT,
+                version: Some(Version::V0x13.into()),
+                params: ParamsString::try_from(&params)?,
+                salt: Some(Salt::new(&salt)?),
+                hash: Some(Output::new(out)?),
+            };
+            Ok(hash.to_string())
+        })
     })?
     .map_err(phc_error)?;
 
@@ -179,16 +207,19 @@ fn verify(ruby: &Ruby, password: Value, phc: Value) -> Result<bool, Error> {
         .ok_or_else(|| Error::new(&ERROR, "the PHC string has no salt"))?
         .to_vec();
     let mut blocks = blocks_for(&params)?;
+    let pool = lanes_pool(params.p_cost())?;
 
-    nupur::gvl::without_gvl(ruby, move || -> argon2::password_hash::Result<bool> {
-        let argon = Argon2::new(Algorithm::Argon2id, version, params);
-        let mut out = Zeroizing::new([0u8; Output::MAX_LENGTH]);
-        let out = out
-            .get_mut(..expected.len())
-            .ok_or(argon2::Error::OutputTooLong)?;
-        argon.hash_password_into_with_memory(&password, &salt, out, blocks.as_mut_slice())?;
-        /* `Output`'s equality is constant-time. */
-        Ok(Output::new(out)? == expected)
+    nupur::gvl::without_gvl(ruby, move || {
+        pool.install(|| -> argon2::password_hash::Result<bool> {
+            let argon = Argon2::new(Algorithm::Argon2id, version, params);
+            let mut out = Zeroizing::new([0u8; Output::MAX_LENGTH]);
+            let out = out
+                .get_mut(..expected.len())
+                .ok_or(argon2::Error::OutputTooLong)?;
+            argon.hash_password_into_with_memory(&password, &salt, out, blocks.as_mut_slice())?;
+            /* `Output`'s equality is constant-time. */
+            Ok(Output::new(out)? == expected)
+        })
     })?
     .map_err(phc_error)
 }

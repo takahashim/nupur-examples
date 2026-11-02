@@ -97,6 +97,61 @@ RSpec.describe NupurArgon2 do
     end
   end
 
+  describe "lanes" do
+    it "computes several lanes to the C reference implementation's answer" do
+      # Answers of the argon2id gem 0.10.0 (the C reference implementation,
+      # its lanes on threads of their own), "password" / "somesalt". p=16
+      # is more lanes than this machine's threads, so threads share lanes.
+      {
+        [65_536, 2, 4] => "GpZ3sK/oH9p7VIiV56G/64Zo/8GaUw434IimaPqxwCo",
+        [32_768, 3, 3] => "5++3ZzXCLxtIrLs5gTVFNMKqWfz6+MdG3yT47/jPe/8",
+        [64, 1, 8] => "LQxwfrPwf9LZKBeBTPW026UE5QmirwAYTI/EW+MFG/g",
+        [256, 1, 16] => "4Y1P9ieHrURkSXeKsCoITCBKBJcawfpcdoma514apaE"
+      }.each do |(m, t, p), hash|
+        phc = NupurArgon2.hash("password", salt: "somesalt", m_cost: m, t_cost: t, p_cost: p)
+        expect(phc).to eq("$argon2id$v=19$m=#{m},t=#{t},p=#{p}$c29tZXNhbHQ$#{hash}")
+        expect(NupurArgon2.verify("password", phc)).to be(true)
+      end
+    end
+
+    it "leaves no thread behind, so a forked child hashes as its parent does" do
+      skip "no fork" unless Process.respond_to?(:fork)
+      phc = NupurArgon2.hash("pw", m_cost: 4_096, t_cost: 1, p_cost: 4)
+      reader, writer = IO.pipe
+      pid = fork do
+        reader.close
+        writer.write(NupurArgon2.verify("pw", phc) && NupurArgon2.hash("pw", m_cost: 4_096, t_cost: 1, p_cost: 4).start_with?("$argon2id$") ? "ok" : "no")
+        writer.close
+        exit!(0)
+      end
+      writer.close
+      deadline = Time.now + 20
+      sleep 0.05 until Process.waitpid(pid, Process::WNOHANG) || Time.now > deadline
+      if Time.now > deadline
+        Process.kill(:KILL, pid)
+        Process.waitpid(pid)
+        raise "the child hung"
+      end
+      expect(reader.read).to eq("ok")
+    end
+
+    it "runs no lane on rayon's global pool" do
+      # In a fresh process: a pool another example made would hide one here.
+      script = <<~RUBY
+        require "nupur_argon2"
+        tasks = -> { Dir.exist?("/proc/self/task") ? Dir.children("/proc/self/task").size : `ps -M -p \#{Process.pid}`.lines.size - 1 }
+        before = tasks.()
+        3.times { NupurArgon2.hash("pw", m_cost: 4_096, t_cost: 1, p_cost: 4) }
+        # A call's pool is dropped as the call ends; its threads leave soon after.
+        deadline = Time.now + 5
+        sleep 0.05 until tasks.() <= before || Time.now > deadline
+        print tasks.() - before
+      RUBY
+      out = IO.popen([RbConfig.ruby, *$LOAD_PATH.flat_map { ["-I", _1] }, "-e", script], &:read)
+      expect(out).to eq("0")
+    end
+  end
+
   describe "the GVL" do
     it "is released while hashing: another thread runs meanwhile" do
       ticks = 0

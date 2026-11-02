@@ -14,8 +14,11 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-argon2 = { version = "0.6", features = ["zeroize"] }
+# `parallel` computes the lanes on rayon; `lanes_pool` gives each call a
+# pool of its own, so rayon's global pool is never made.
+argon2 = { version = "0.6", features = ["zeroize", "parallel"] }
 getrandom = "0.4"
+rayon = "1.7"
 # The binding layer, from a Makiri checkout beside this repository. A git
 # dependency with a `rev` replaces this once the trial settles.
 nupur = { path = "../makiri/ext/makiri/rust/nupur" }
