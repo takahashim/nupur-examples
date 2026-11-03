@@ -275,9 +275,9 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     m.define_module_function("parse", function!(parse, -1))?;
 
     /* Documents: a parse into a tape, read where it is asked. */
-    let doc_class = m.define_data_class("Document", None)?;
+    let doc_class = m.define_data_class(ruby, "Document", None)?;
     doc::DOC_CLASS.set(doc_class)?;
-    let node_class = m.define_data_class("Node", None)?;
+    let node_class = m.define_data_class(ruby, "Node", None)?;
     doc::NODE_CLASS.set(node_class)?;
     m.define_module_function("load", function!(doc::load, -1))?;
     let enumerable =
