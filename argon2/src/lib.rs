@@ -101,7 +101,7 @@ pub(crate) fn phc_error(e: impl core::fmt::Display) -> Error {
 /// `hash(password, salt: nil, m_cost:, t_cost:, p_cost:, output_len:)`.
 fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let a = scan(ruby, args, Shape::with_keywords(1, 0))?;
-    let kw = Kwargs::from_scan(a.keywords()).only(&HASH_KEYWORDS)?;
+    let kw = Kwargs::from_scan(a.keywords()).only(ruby, &HASH_KEYWORDS)?;
     let password = Password::copy(string_arg(a.required(0))?)?;
 
     let m_cost = u32_kw(ruby, kw, "m_cost", Params::DEFAULT_M_COST)?;
