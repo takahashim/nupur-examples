@@ -26,7 +26,7 @@
 
 use argon2::password_hash::phc::{ParamsString, Salt};
 use argon2::{Params, PasswordHash, Version, ARGON2ID_IDENT};
-use nupur::args::{integer_arg, scan, string_arg, Kwargs, Shape};
+use nupur::args::{integer_arg, scan, string_arg, Known, Kwargs, Shape};
 use nupur::rb::{prelude::*, Builtin, Error, ExceptionClass, RbConst, Ruby, Value};
 use nupur::string::ReadError;
 use nupur::{function, rb};
@@ -57,7 +57,7 @@ const HASH_KEYWORDS: [&str; 5] = ["salt", "m_cost", "t_cost", "p_cost", "output_
 /// Keyword `name` as a `u32`, or `default` when absent. An Integer out of
 /// range - negative, or past `u32` - is `ArgumentError`; anything but an
 /// Integer is `TypeError`.
-fn u32_kw(ruby: &Ruby, kw: Kwargs, name: &str, default: u32) -> Result<u32, Error> {
+fn u32_kw(ruby: &Ruby, kw: Known, name: &str, default: u32) -> Result<u32, Error> {
     match kw.value(ruby, name)? {
         None => Ok(default),
         Some(v) => {
@@ -101,8 +101,7 @@ pub(crate) fn phc_error(e: impl core::fmt::Display) -> Error {
 /// `hash(password, salt: nil, m_cost:, t_cost:, p_cost:, output_len:)`.
 fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let a = scan(ruby, args, Shape::with_keywords(1, 0))?;
-    let kw = Kwargs::from_scan(a.keywords());
-    kw.only(&HASH_KEYWORDS)?;
+    let kw = Kwargs::from_scan(a.keywords()).only(&HASH_KEYWORDS)?;
     let password = Password::copy(string_arg(a.required(0))?)?;
 
     let m_cost = u32_kw(ruby, kw, "m_cost", Params::DEFAULT_M_COST)?;
