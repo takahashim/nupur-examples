@@ -33,11 +33,11 @@ pub fn max_len(s: &[u8]) -> usize {
 /// The bytes that may need escaping, one set per mode: a control, `"` and
 /// `\\` always; `/` and U+2028's lead byte (0xE2) under `script_safe`;
 /// every byte past ASCII under `ascii_only`.
-const SETS: [nupur::bytes::ByteSet; 4] = [
-    nupur::bytes::ByteSet::new(0x20, b"\"\\", false),
-    nupur::bytes::ByteSet::new(0x20, b"\"\\/\xe2", false),
-    nupur::bytes::ByteSet::new(0x20, b"\"\\", true),
-    nupur::bytes::ByteSet::new(0x20, b"\"\\/\xe2", true),
+const SETS: [crate::bytes::ByteSet; 4] = [
+    crate::bytes::ByteSet::new(0x20, b"\"\\", false),
+    crate::bytes::ByteSet::new(0x20, b"\"\\/\xe2", false),
+    crate::bytes::ByteSet::new(0x20, b"\"\\", true),
+    crate::bytes::ByteSet::new(0x20, b"\"\\/\xe2", true),
 ];
 
 /// The first index from `i` whose byte may need escaping, or `s.len()`:
@@ -45,7 +45,7 @@ const SETS: [nupur::bytes::ByteSet; 4] = [
 #[inline]
 fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
     let set = &SETS[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)];
-    nupur::bytes::find(s, i, set)
+    crate::bytes::find(s, i, set)
 }
 
 /// `s` as a quoted JSON string, appended to `out`: its room reserved

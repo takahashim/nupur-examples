@@ -493,7 +493,7 @@ pub struct ParseError(pub &'static str);
 
 const MAX_DEPTH: u32 = 10_000;
 
-const STRING_END: nupur::bytes::ByteSet = nupur::bytes::ByteSet::new(0x20, b"\"\\", false);
+const STRING_END: crate::bytes::ByteSet = crate::bytes::ByteSet::new(0x20, b"\"\\", false);
 
 struct Builder<'a> {
     s: &'a [u8],
@@ -794,7 +794,7 @@ impl Builder<'_> {
     fn string(&mut self) -> Result<Entry, ParseError> {
         let s = self.s;
         let start = self.pos + 1;
-        let run_end = nupur::bytes::find(s, start, &STRING_END);
+        let run_end = crate::bytes::find(s, start, &STRING_END);
         if s.get(run_end) == Some(&b'"') {
             self.pos = run_end + 1;
             return Ok(Entry::Str {
@@ -806,7 +806,7 @@ impl Builder<'_> {
         let off = out.len();
         let mut i = start;
         loop {
-            let run_end = nupur::bytes::find(s, i, &STRING_END);
+            let run_end = crate::bytes::find(s, i, &STRING_END);
             let run = s.get(i..run_end).unwrap_or_default();
             out.try_reserve(run.len() + 4)
                 .map_err(|_| ParseError("out of memory"))?;

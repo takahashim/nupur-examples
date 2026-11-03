@@ -17,6 +17,7 @@
 #![warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod bytes;
 mod doc;
 mod edit;
 mod eisel_lemire;
@@ -303,7 +304,8 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     Ok(())
 }
 
-/* The one `unsafe` of the extension, and the one exported name. */
+/* The extension's one exported name, and its one `unsafe` beside `bytes`'s
+ * 16-byte loads. */
 #[allow(
     unsafe_code,
     reason = "Ruby's entry point: `no_mangle` so Ruby finds it, `run_init` under the GVL Ruby holds"

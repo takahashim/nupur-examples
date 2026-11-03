@@ -854,9 +854,9 @@ fn flush_array(
 
 /// What ends a run of plain bytes in a string's body: a `"`, a `\\`, and -
 /// unless `allow_control_characters` - a control character.
-const STRING_END: nupur::bytes::ByteSet = nupur::bytes::ByteSet::new(0x20, b"\"\\", false);
-const STRING_END_CONTROLS_ALLOWED: nupur::bytes::ByteSet =
-    nupur::bytes::ByteSet::new(0, b"\"\\", false);
+const STRING_END: crate::bytes::ByteSet = crate::bytes::ByteSet::new(0x20, b"\"\\", false);
+const STRING_END_CONTROLS_ALLOWED: crate::bytes::ByteSet =
+    crate::bytes::ByteSet::new(0, b"\"\\", false);
 
 /// The first index from `i` that ends a run of plain bytes in a string's
 /// body, or `s.len()`: sixteen bytes at a time (Nupur's `bytes::find`).
@@ -867,7 +867,7 @@ fn plain_run(s: &[u8], i: usize, controls: bool) -> usize {
     } else {
         &STRING_END_CONTROLS_ALLOWED
     };
-    nupur::bytes::find(s, i, set)
+    crate::bytes::find(s, i, set)
 }
 
 /// Where a decoded string's bytes are.
