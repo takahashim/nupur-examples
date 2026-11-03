@@ -38,7 +38,7 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let source = nupur::args::string_arg(a.required(0))?;
     /* `gvl:` true keeps the GVL, false releases it; by default a source
      * of RELEASE_AT bytes or more is parsed with it released. */
-    let kw = nupur::args::Kwargs::from_scan(a.keywords()).only(&["gvl"])?;
+    let kw = nupur::args::Kwargs::from_scan(a.keywords()).only(ruby, &["gvl"])?;
     let gvl = kw.value(ruby, "gvl")?;
     if !source.reads_as_utf8_bytes() || !source.ruby_knows_utf8()? {
         return Err(parser_error("load takes a valid UTF-8 String"));
