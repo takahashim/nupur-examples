@@ -646,7 +646,7 @@ impl<'a> Parser<'a> {
         let ruby = self.ruby;
         let bytes = self.text(t);
         let s = if self.opts.freeze {
-            nupur::string::interned_utf8(ruby, bytes)?
+            nupur::string::interned_utf8_trusting(ruby, bytes)?
         } else {
             /* The source is UTF-8, and an escape decodes to UTF-8. */
             nupur::string::utf8_str_trusting(ruby, bytes)?
@@ -670,7 +670,7 @@ impl<'a> Parser<'a> {
                 .map_err(|_| nupur::rb::error::internal_error("a key that is not UTF-8"))?;
             Key::Sym(nupur::build::symbol(self.ruby, name)?)
         } else {
-            Key::Str(nupur::string::interned_utf8(self.ruby, self.text(t))?)
+            Key::Str(nupur::string::interned_utf8_trusting(self.ruby, self.text(t))?)
         };
         if let Text::Input(a, b) = t {
             self.keys.put(self.s, a, b, key);

@@ -236,7 +236,7 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * has one (the coderange it caches, or keeps after a scan); an
      * ASCII-8BIT source, read as UTF-8 bytes as the json gem reads it, is
      * checked by std's validator. */
-    let known = source.ruby_knows_utf8()?;
+    let known = source.scanned_utf8()?;
     source.with_locked_bytes(|bytes| {
         if !known && core::str::from_utf8(bytes).is_err() {
             return Err(errors::parser_error("source is not valid UTF-8"));

@@ -396,7 +396,7 @@ impl<'a> Generator<'a> {
          * scan Ruby then keeps), as the json gem asks it. The coderange is
          * Ruby's own invariant, not outside input: were it wrong, the output
          * would hold the same bytes the String does, never a memory error. */
-        if !s.ruby_knows_utf8()? {
+        if !s.scanned_utf8()? {
             if s.is_binary() {
                 let b = s.with_bytes(|b| b.iter().find(|b| !b.is_ascii()).copied().unwrap_or(0));
                 return Err(generator_error(format_args!(

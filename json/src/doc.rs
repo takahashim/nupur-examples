@@ -40,7 +40,7 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * of RELEASE_AT bytes or more is parsed with it released. */
     let kw = nupur::args::Kwargs::from_scan(a.keywords()).only(ruby, &["gvl"])?;
     let gvl = kw.value(ruby, "gvl")?;
-    if !source.reads_as_utf8_bytes() || !source.ruby_knows_utf8()? {
+    if !source.reads_as_utf8_bytes() || !source.scanned_utf8()? {
         return Err(parser_error("load takes a valid UTF-8 String"));
     }
     /* The tape holds positions in 32 bits: a longer source is refused
@@ -829,7 +829,7 @@ impl<'a> Build<'a> {
         if !matches!(cached, Entry::Null) && self.tape.text(&cached) == bytes {
             return Ok(self.key_vals[slot]);
         }
-        let v = nupur::string::interned_utf8(self.ruby, bytes)?.as_value();
+        let v = nupur::string::interned_utf8_trusting(self.ruby, bytes)?.as_value();
         self.key_entries[slot] = e;
         self.key_vals[slot] = v;
         Ok(v)
