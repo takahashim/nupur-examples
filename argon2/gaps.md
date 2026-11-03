@@ -6,13 +6,20 @@ Makiri repository), or by a decision that it is the extension's to keep.
 
 ## Open
 
-- **Zeroing a copied secret is the extension's.** Nupur reads a String by
-  copying (`RString::append_to`), which is right for a password, but the
-  copy is a plain `Vec<u8>`; the extension wraps it in `zeroize::Zeroizing`
-  (`work::Password`). Whether Nupur should offer a zeroing copy, or a read
-  that hands the bytes to a closure and zeroes them after, is open.
+None.
 
 ## The extension's to keep
+
+- **Zeroing a copied secret.** Nupur's `string::read_bytes` reserves
+  exactly, copies once, and hands over the `Vec` it copied into; the
+  extension wraps it in `zeroize::Zeroizing` (`work::Password`), a move,
+  so no unzeroed copy of the password is left in the extension or in
+  Nupur. Only the extension knows the bytes are a secret. A zeroing read
+  in Nupur would cost it a dependency (or volatile writes of its own) for
+  one consumer, and would read as a promise it cannot keep: the Ruby
+  String the password came from is freed by the GC unzeroed. A read that
+  lends a zeroed copy to a closure fits Argon2 worse, as the password has
+  to outlive the release of the GVL.
 
 - **A hash cannot be stopped part-way.** Nupur's
   `gvl::without_gvl_cancellable` lends a body a `Cancel` to ask, but the

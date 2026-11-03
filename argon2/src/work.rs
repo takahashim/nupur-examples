@@ -70,16 +70,12 @@ impl Limited {
 pub struct Password(Zeroizing<Vec<u8>>);
 
 impl Password {
-    /// `s`'s bytes, whatever its encoding. The reservation is fallible
-    /// (`NoMemoryError`); the copy itself cannot run short, since nothing
-    /// runs between the length read and the copy.
+    /// `s`'s bytes, whatever its encoding, read by Nupur's `read_bytes`
+    /// (`NoMemoryError` when the reservation fails). It reserves exactly and
+    /// copies once, and hands over the buffer it copied into: wrapping that
+    /// moves it, so no unzeroed copy is left behind.
     pub fn copy(s: RString) -> Result<Password, Error> {
-        let mut v = Zeroizing::new(Vec::new());
-        v.try_reserve_exact(s.len()).map_err(|_| no_memory())?;
-        s.append_to(0, &mut v).map_err(|_| {
-            nupur::rb::error::internal_error("nupur_argon2: a String grew under a copy")
-        })?;
-        Ok(Password(v))
+        Ok(Password(Zeroizing::new(nupur::string::read_bytes(s)?)))
     }
 }
 
