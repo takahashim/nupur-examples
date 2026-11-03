@@ -943,7 +943,6 @@ impl<'a> Build<'a> {
 /// that name, nil where none - through `klass.new(*values)`. A prototype of
 /// a typed parse: no Hash is made for the objects themselves.
 pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result<Value, Error> {
-    use nupur::rb::Module;
     let doc = DOC.check(this)?;
     let tape = &doc.data().tape;
     let klass = nupur::rb::RClass::from_value(klass)
@@ -956,7 +955,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
             reason = "a prototype: the class's own members list"
         )
     )]
-    let members = klass.call_method(ruby, "members", &[])?;
+    let members = nupur::rb::call::call_method(ruby, klass, "members", &[])?;
     let members = RArray::from_value(members)
         .ok_or_else(|| nupur::rb::error::type_error("members is not an Array"))?;
     let mut names: Vec<Vec<u8>> = Vec::new();
@@ -1030,7 +1029,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
             dylint_lib = "nupur_lints",
             allow(runs_callers_ruby, reason = "a prototype: Struct.new / Data.new")
         )]
-        let obj = klass.call_method(ruby, "new", &vals[..names.len().min(64)])?;
+        let obj = nupur::rb::call::call_method(ruby, klass, "new", &vals[..names.len().min(64)])?;
         nupur::build::push(out, obj)?;
         i = end as usize;
     }

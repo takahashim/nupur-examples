@@ -306,7 +306,7 @@ impl<'a> Generator<'a> {
             ("script_safe", opts.script_safe),
             ("allow_duplicate_key", opts.allow_duplicate_key),
         ] {
-            let v = nupur::rb::value::boolean(ruby, b);
+            let v = ruby.boolean(b);
             nupur::build::aset(h, nupur::build::symbol(ruby, name)?, v)?;
         }
         let Some(state_class) = json_state_class(ruby)? else {
@@ -319,7 +319,7 @@ impl<'a> Generator<'a> {
                 reason = "JSON::State.new is the json gem's own, called only to hand its to_json a state"
             )
         )]
-        let state = state_class.call_method(ruby, "new", &[h.as_value()])?;
+        let state = nupur::rb::call::call_method(ruby, state_class, "new", &[h.as_value()])?;
         Ok(state)
     }
 
