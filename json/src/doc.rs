@@ -40,9 +40,13 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * of RELEASE_AT bytes or more is parsed with it released. */
     let kw = nupur::args::Kwargs::from_scan(a.keywords()).only(ruby, &["gvl"])?;
     let gvl = kw.value(ruby, "gvl")?;
-    if !source.reads_as_utf8_bytes() || !source.scanned_utf8()? {
+    if !source.reads_as_utf8_bytes() {
         return Err(parser_error("load takes a valid UTF-8 String"));
     }
+    /* Ruby's cached answer when it has one; otherwise std's validator
+     * checks the copy (with the GVL released, when the parse is), which is
+     * faster than Ruby's scan on multibyte text. */
+    let check = !source.cached_utf8();
     /* The tape holds positions in 32 bits: a longer source is refused
      * rather than read with its positions cut short. */
     if u32::try_from(source.len()).is_err() {
@@ -64,14 +68,23 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
             )
         )]
         let parsed = nupur::gvl::without_gvl_cancellable(ruby, move |cancel| {
+            checked(&copy, check)?;
             crate::tape::parse(copy, probe, Some(cancel))
         })?;
         parsed
     } else {
-        crate::tape::parse(copy, probe, None)
+        checked(&copy, check).and_then(|()| crate::tape::parse(copy, probe, None))
     }
     .map_err(crate::errors::tape_error)?;
     wrap_tape(ruby, tape)
+}
+
+/// `source` as UTF-8, checked by std when `check` asks.
+fn checked(source: &[u8], check: bool) -> Result<(), crate::tape::ParseError> {
+    if check && core::str::from_utf8(source).is_err() {
+        return Err(crate::tape::ParseError("load takes a valid UTF-8 String"));
+    }
+    Ok(())
 }
 
 /// `NupurJSON::Document.new(obj)`: a document of a Ruby value, made in the

@@ -29,6 +29,24 @@ RSpec.describe "NupurJSON.load" do
     expect(d["c"].to_ruby).to eq({})
   end
 
+  # A String Ruby has not scanned yet (as File.binread makes) is checked by
+  # the extension, not by Ruby's scan; held or released, the answer is one.
+  it "reads UTF-8 that Ruby has not scanned, and refuses what is not UTF-8" do
+    text = '{"k":"日本語","é":[1]}'
+    [false, true].each do |gvl|
+      fresh = text.b.force_encoding(Encoding::UTF_8)
+      expect(NupurJSON.load(fresh, gvl: gvl).to_ruby).to eq(JSON.parse(text))
+      expect(NupurJSON.load(text.b, gvl: gvl).to_ruby).to eq(JSON.parse(text))
+      ["[\"\xFF\"]", "[\"\xE6\x97\"]", "[\"\xED\xA0\x80\"]"].each do |bad|
+        [bad.b, bad.b.force_encoding(Encoding::UTF_8)].each do |src|
+          expect { NupurJSON.load(src, gvl: gvl) }
+            .to raise_error(NupurJSON::ParserError, /valid UTF-8/)
+        end
+      end
+    end
+    expect { NupurJSON.load(text.encode(Encoding::UTF_16LE)) }.to raise_error(NupurJSON::ParserError)
+  end
+
   it "tells arrays from objects and counts them" do
     d = NupurJSON.load('{"a":[1,2,3],"o":{"k":1}}')
     expect([d.object?, d.array?, d["a"].array?, d["o"].object?]).to eq([true, false, true, true])
