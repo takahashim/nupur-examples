@@ -250,7 +250,9 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
 
 fn check(ruby: &Ruby) -> Result<(), Error> {
     nupur::abi::check_running_api("nupur_json", "rake compile")?;
-    nupur::abi::check_raise_state(ruby)
+    nupur::abi::check_raise_state(ruby)?;
+    /* Its first class, there before `init`: a `require` an exit cut short. */
+    nupur::abi::check_undefined(ruby, &["NupurJSON", "InternalError"])
 }
 
 fn init(ruby: &Ruby) -> Result<(), Error> {
