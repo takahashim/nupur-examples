@@ -92,7 +92,7 @@ RSpec.describe "editing a NupurJSON document" do
   it "answers a document shareable between Ractors" do
     d2 = doc.set("a", [1])
     expect(Ractor.shareable?(d2)).to be(true)
-    expect(Ractor.new(d2) { |d| d.to_json }.take).to eq('{"a":[1],"c":{"d":[]},"e":12345678901234567890}')
+    expect(Ractor.new(d2) { |d| d.to_json }.then { |r| r.respond_to?(:value) ? r.value : r.take }).to eq('{"a":[1],"c":{"d":[]},"e":12345678901234567890}')
   end
 
   it "edits as the same edit of the Ruby value does, chained, at random" do
