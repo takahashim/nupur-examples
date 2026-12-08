@@ -596,7 +596,25 @@ impl<'a> Generator<'a> {
     }
 
     fn object(&mut self, h: RHash) -> Result<(), Error> {
-        let opts = self.opts;
+        let Some((depth, opened)) = self.object_open(h.is_empty())? else {
+            return Ok(());
+        };
+        let mut st = Pairs::default();
+        /* Walked in place, as the json gem walks it, in either mode: this is
+         * `rb_hash_foreach`, the walk `Hash#each` is, so Ruby code a `to_json`
+         * runs inside it is guarded as a block's is - adding a key raises
+         * Ruby's "can't add a new key into hash during iteration". */
+        nupur::hash::hash_foreach(h, |k, v| self.object_pair(&mut st, depth, k, v))?;
+        self.object_close(h, &st, opened)
+    }
+
+    /// A Hash's opening, written: its depth and record, or `None` for an
+    /// empty one, written whole.
+    #[inline(always)]
+    fn object_open(
+        &mut self,
+        empty: bool,
+    ) -> Result<Option<(u64, Option<crate::tape::Opened>)>, Error> {
         let depth = self.enter()?;
         let opened = match &mut self.rec {
             Some(r) => Some(
@@ -605,40 +623,49 @@ impl<'a> Generator<'a> {
             ),
             None => None,
         };
-        if h.is_empty() {
+        if empty {
             self.put(b"{}")?;
             self.depth -= 1;
-            return self.closed(opened, 0);
+            self.closed(opened, 0)?;
+            return Ok(None);
         }
         self.put(b"{")?;
-        let mut first = true;
-        let mut pairs = 0usize;
-        let mut kinds = KeyKinds::default();
-        /* Walked in place, as the json gem walks it, in either mode: this is
-         * `rb_hash_foreach`, the walk `Hash#each` is, so Ruby code a `to_json`
-         * runs inside it is guarded as a block's is - adding a key raises
-         * Ruby's "can't add a new key into hash during iteration". */
-        nupur::hash::hash_foreach(h, |k, v| {
-            if !first {
-                self.put(b",")?;
-            }
-            first = false;
-            if !opts.object_nl.is_empty() {
-                self.put(&opts.object_nl)?;
-            }
-            self.put_indent(depth)?;
-            self.write_key(k, &mut kinds)?;
-            if !opts.space_before.is_empty() {
-                self.put(&opts.space_before)?;
-            }
-            self.put(b":")?;
-            if !opts.space.is_empty() {
-                self.put(&opts.space)?;
-            }
-            pairs += 1;
-            self.value(v)
-        })?;
-        if kinds.mixed && !opts.allow_duplicate_key {
+        Ok(Some((depth, opened)))
+    }
+
+    /// A pair of the Hash open at `depth`, written.
+    #[inline(always)]
+    fn object_pair(&mut self, st: &mut Pairs, depth: u64, k: Value, v: Value) -> Result<(), Error> {
+        let opts = self.opts;
+        if st.pairs > 0 {
+            self.put(b",")?;
+        }
+        if !opts.object_nl.is_empty() {
+            self.put(&opts.object_nl)?;
+        }
+        self.put_indent(depth)?;
+        self.write_key(k, &mut st.kinds)?;
+        if !opts.space_before.is_empty() {
+            self.put(&opts.space_before)?;
+        }
+        self.put(b":")?;
+        if !opts.space.is_empty() {
+            self.put(&opts.space)?;
+        }
+        st.pairs += 1;
+        self.value(v)
+    }
+
+    /// The Hash `h`, its pairs written, closed.
+    #[inline(always)]
+    fn object_close(
+        &mut self,
+        h: RHash,
+        st: &Pairs,
+        opened: Option<crate::tape::Opened>,
+    ) -> Result<(), Error> {
+        let opts = self.opts;
+        if st.kinds.mixed && !opts.allow_duplicate_key {
             self.check_duplicates(h)?;
         }
         self.depth -= 1;
@@ -647,22 +674,30 @@ impl<'a> Generator<'a> {
             self.put_indent(self.depth)?;
         }
         self.put(b"}")?;
-        self.closed(opened, pairs)
+        self.closed(opened, st.pairs)
     }
 
     /// The key `k`, quoted: from the cache when it was written before (and
     /// no tape is recorded, which wants each string noted).
-    #[inline]
+    #[inline(always)]
     fn write_key(&mut self, k: Value, kinds: &mut KeyKinds) -> Result<(), Error> {
+        if self.rec.is_none() {
+            if let Some((at, len, sym)) = self.keys.get(k) {
+                if escape::append_within(&mut self.out, at, len).map_err(|()| no_memory())? {
+                    kinds.note(sym);
+                    return Ok(());
+                }
+            }
+        }
+        self.write_key_missed(k, kinds)
+    }
+
+    /// The key `k`, not in the cache: written, and cached when it may be.
+    #[inline(never)]
+    fn write_key_missed(&mut self, k: Value, kinds: &mut KeyKinds) -> Result<(), Error> {
         if self.rec.is_some() {
             let key = self.key(k, kinds)?;
             return self.string(key);
-        }
-        if let Some((at, len, sym)) = self.keys.get(k) {
-            if escape::append_within(&mut self.out, at, len).map_err(|()| no_memory())? {
-                kinds.note(sym);
-                return Ok(());
-            }
         }
         let ruby = self.ruby;
         /* A frozen String only: a Hash compared by identity keeps its
@@ -761,6 +796,13 @@ fn json_state_class(ruby: &Ruby) -> Result<Option<RClass>, Error> {
 
 /// Whether one Hash's keys are both Strings and Symbols, which could spell
 /// one name twice.
+/// The pairs of the Hash being written, counted, and its keys' kinds.
+#[derive(Default)]
+struct Pairs {
+    pairs: usize,
+    kinds: KeyKinds,
+}
+
 #[derive(Default)]
 struct KeyKinds {
     first_sym: Option<bool>,
