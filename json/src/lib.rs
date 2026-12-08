@@ -27,6 +27,8 @@ mod escape;
 mod fpconv;
 mod generate;
 mod parse;
+#[cfg(feature = "gc_probe")]
+mod probe;
 mod tape;
 
 use nupur::args::{scan, string_arg, Shape};
@@ -244,6 +246,10 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
         }
         parse::DocumentParser::new(ruby, &opts, bytes).document()
     })?;
+    #[cfg(feature = "gc_probe")]
+    if let Ok(v) = &doc {
+        probe::record(ruby, *v)?;
+    }
     doc
 }
 

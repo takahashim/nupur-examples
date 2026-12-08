@@ -20,6 +20,11 @@ nupur = { path = "../../nupur/nupur" }
 
 [workspace]
 
+[features]
+# A debugging jig (src/probe.rs): which GC roots hold the last parse's
+# result during the next parse.
+gc_probe = []
+
 # As Nupur's test extension: a panic reaches Ruby as an exception, never
 # an abort. Overflow checks stay on in release, as Makiri keeps them.
 [profile.release]

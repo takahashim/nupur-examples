@@ -39,6 +39,8 @@ impl From<Error> for Back {
 /// caller's locals, lent: made where they live, so neither is built
 /// elsewhere and copied in - 14KB a document.
 pub(super) struct Emit<'s, 'r, 'm> {
+    #[cfg(feature = "gc_probe")]
+    ruby: &'r Ruby,
     m: &'m mut Machine<'r, MSTACK>,
     ops: &'m mut [Op<'s>; OPS],
     n: usize,
@@ -49,10 +51,13 @@ pub(super) struct Emit<'s, 'r, 'm> {
 
 impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     pub(super) fn new(
+        _ruby: &'r Ruby,
         m: &'m mut Machine<'r, MSTACK>,
         ops: &'m mut [Op<'s>; OPS],
     ) -> Emit<'s, 'r, 'm> {
         Emit {
+            #[cfg(feature = "gc_probe")]
+            ruby: _ruby,
             m,
             ops,
             n: 0,
@@ -84,6 +89,8 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     }
 
     fn run(&mut self) -> Result<(), Back> {
+        #[cfg(feature = "gc_probe")]
+        crate::probe::tick(self.ruby);
         let n = core::mem::replace(&mut self.n, 0);
         match self.m.run(self.ops.get(..n).unwrap_or_default())? {
             None => Ok(()),
@@ -102,7 +109,7 @@ impl<'a, const V: usize> Parser<'a, V> {
     pub(super) fn fast_document(&mut self) -> Result<Value, Back> {
         let mut m = Machine::new(self.ruby);
         let mut ops = [Op::HashClose; OPS];
-        let mut e = Emit::new(&mut m, &mut ops);
+        let mut e = Emit::new(self.ruby, &mut m, &mut ops);
         self.skip_ws()?;
         if self.pos >= self.s.len() {
             return Err(self.error_here("unexpected end of input").into());
