@@ -4,7 +4,7 @@
 //! the parse back to the start, read by the parser value by value.
 
 use super::*;
-use nupur::build::{Machine, Op, Stopped};
+use nupur::build::{Machine, Op, Program, Stopped};
 
 /// Ops gathered before a run.
 const OPS: usize = 256;
@@ -37,13 +37,12 @@ impl From<Error> for Back {
 
 /// The program being written and the machine it runs on, both the
 /// caller's locals, lent: made where they live, so neither is built
-/// elsewhere and copied in - 14KB a document.
+/// elsewhere and copied in, and neither cleared - 14KB a document.
 pub(super) struct Emit<'s, 'r, 'm> {
     #[cfg(feature = "gc_probe")]
     ruby: &'r Ruby,
     m: &'m mut Machine<'r, MSTACK>,
-    ops: &'m mut [Op<'s>; OPS],
-    n: usize,
+    ops: &'m mut Program<'s, OPS>,
     /// The machine's stack height once every op so far has run.
     height: usize,
     nopen: usize,
@@ -53,14 +52,13 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     pub(super) fn new(
         _ruby: &'r Ruby,
         m: &'m mut Machine<'r, MSTACK>,
-        ops: &'m mut [Op<'s>; OPS],
+        ops: &'m mut Program<'s, OPS>,
     ) -> Emit<'s, 'r, 'm> {
         Emit {
             #[cfg(feature = "gc_probe")]
             ruby: _ruby,
             m,
             ops,
-            n: 0,
             height: 0,
             nopen: 0,
         }
@@ -68,13 +66,10 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
 
     #[inline]
     fn op(&mut self, op: Op<'s>) -> Result<(), Back> {
-        if self.n == OPS {
+        if self.ops.is_full() {
             self.run()?;
         }
-        if let Some(slot) = self.ops.get_mut(self.n) {
-            *slot = op;
-            self.n += 1;
-        }
+        self.ops.push(op);
         Ok(())
     }
 
@@ -91,8 +86,9 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     fn run(&mut self) -> Result<(), Back> {
         #[cfg(feature = "gc_probe")]
         crate::probe::tick(self.ruby);
-        let n = core::mem::replace(&mut self.n, 0);
-        match self.m.run(self.ops.get(..n).unwrap_or_default())? {
+        let ran = self.m.run(self.ops.steps());
+        self.ops.clear();
+        match ran? {
             None => Ok(()),
             Some(Stopped::Duplicate { .. }) => Err(Back::Again),
         }
@@ -108,8 +104,7 @@ impl<'a, const V: usize> Parser<'a, V> {
     /// The one value the whole text holds, as a program.
     pub(super) fn fast_document(&mut self) -> Result<Value, Back> {
         let mut m = Machine::new(self.ruby);
-        /* A push of `false`, all of whose bytes are zero: cleared in place. */
-        let mut ops = [Op::Value(self.ruby.qfalse()); OPS];
+        let mut ops = Program::new();
         let mut e = Emit::new(self.ruby, &mut m, &mut ops);
         self.skip_ws()?;
         if self.pos >= self.s.len() {
