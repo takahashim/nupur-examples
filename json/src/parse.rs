@@ -593,7 +593,26 @@ impl<'a, const V: usize> Parser<'a, V> {
     /// The string at the cursor, decoded: in place in the input when it
     /// holds no escape (the common case, with no copy), else into
     /// `scratch`.
+    ///
+    /// The common case is found here, in the caller: one scan, in a
+    /// function that fails nothing ([`plain_end`]), and the offsets it
+    /// answers. Only a string with an escape, or one that is not a string,
+    /// reaches the reader that can fail, whose frame has room for an error.
+    #[inline(always)]
     fn string(&mut self) -> Result<Text, Error> {
+        let body = self.pos + 1;
+        let end = plain_end(self.s, body, !self.opts.allow_control_characters);
+        if self.s.get(end) == Some(&b'"') {
+            self.pos = end + 1;
+            return Ok(Text::Input(body, end));
+        }
+        self.string_decoded()
+    }
+
+    /// [`string`](Self::string), for a string that is not plain to its
+    /// closing quote.
+    #[inline(never)]
+    fn string_decoded(&mut self) -> Result<Text, Error> {
         let start = self.pos;
         self.pos += 1; // '"'
         let body = self.pos;
@@ -1231,6 +1250,13 @@ fn plain_run(s: &[u8], i: usize, controls: bool) -> usize {
         &STRING_END_CONTROLS_ALLOWED
     };
     crate::bytes::find(s, i, set)
+}
+
+/// [`plain_run`], as a function of its own: registers in, an index out, for
+/// the scan every string starts with.
+#[inline(never)]
+fn plain_end(s: &[u8], i: usize, controls: bool) -> usize {
+    plain_run(s, i, controls)
 }
 
 /// Where a decoded string's bytes are.
