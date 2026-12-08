@@ -220,10 +220,16 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn put_indent(&mut self, depth: u64) -> Result<(), Error> {
         if self.opts.indent.is_empty() {
             return Ok(());
         }
+        self.put_indent_run(depth)
+    }
+
+    #[inline(never)]
+    fn put_indent_run(&mut self, depth: u64) -> Result<(), Error> {
         let n = usize::try_from(depth).unwrap_or(usize::MAX);
         self.room(self.opts.indent.len().saturating_mul(n))?;
         for _ in 0..n {
@@ -232,6 +238,7 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn enter(&mut self) -> Result<u64, Error> {
         let max = self.opts.max_nesting;
         if max != 0 && self.depth >= max {
@@ -578,6 +585,7 @@ impl<'a> Generator<'a> {
 
     /// A recorded container closed, its `len` children and its bracket
     /// written.
+    #[inline(always)]
     fn closed(&mut self, opened: Option<crate::tape::Opened>, len: usize) -> Result<(), Error> {
         match (&mut self.rec, opened) {
             (Some(r), Some(o)) => recorded(r.close(o, len, self.out.len())),
