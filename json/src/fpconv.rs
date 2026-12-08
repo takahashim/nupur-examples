@@ -204,7 +204,7 @@ fn round_digit(digits: &mut [u8], ndigits: usize, delta: u64, mut rem: u64, kapp
     }
 }
 
-fn generate_digits(fp: Fp, upper: Fp, lower: Fp, digits: &mut [u8; 18], k: &mut i32) -> usize {
+fn generate_digits(fp: Fp, upper: Fp, lower: Fp, digits: &mut Digits, k: &mut i32) -> usize {
     let wfrac = upper.frac.wrapping_sub(fp.frac);
     let mut delta = upper.frac.wrapping_sub(lower.frac);
     let shift = u32::try_from(-upper.exp).unwrap_or(0);
@@ -280,7 +280,7 @@ fn generate_digits(fp: Fp, upper: Fp, lower: Fp, digits: &mut [u8; 18], k: &mut 
     }
 }
 
-fn grisu2(bits: u64, digits: &mut [u8; 18]) -> (usize, i32) {
+fn grisu2(bits: u64, digits: &mut Digits) -> (usize, i32) {
     let w0 = build_fp(bits);
     let (lower, upper) = normalized_boundaries(w0);
     let mut w = w0;
@@ -296,31 +296,58 @@ fn grisu2(bits: u64, digits: &mut [u8; 18]) -> (usize, i32) {
     (n, kk)
 }
 
-/// The digits, laid out as the json gem lays them out, into `b` from `n`.
-/// At most 32 bytes in all (the C's bound), so every index below is in
-/// `b`; the copies are byte loops, cheaper than a `memcpy` call for the
-/// few bytes a double takes.
+/// The digits' buffer: Grisu2 writes at most 18, at its start. The rest is
+/// room, so the layout below copies a fixed 18 bytes from any digit on.
+type Digits = [u8; 40];
+
+/// The text's buffer: at most 32 bytes are the number (the C's bound), the
+/// rest room for the fixed-width copies to run past it.
+type Text = [u8; 64];
+
+/// Eighteen bytes of `digits` from `from`, to `b` at `at`: more than the
+/// digits there may be, of a width the compiler knows - two loads and two
+/// stores, where a copy of just the digits is a loop or a call. What it
+/// writes past them is overwritten, or left past the text's end.
 #[inline(always)]
-fn emit_digits(digits: &[u8], k: i32, neg: bool, b: &mut [u8; 32], n: &mut usize) {
-    let mut put = |c: u8| {
-        if let Some(slot) = b.get_mut(*n) {
-            *slot = c;
-        }
-        *n += 1;
-    };
-    let ndigits = i32::try_from(digits.len()).unwrap_or(0);
+fn copy18(b: &mut Text, at: usize, digits: &Digits, from: usize) {
+    if let (Some(dst), Some(src)) = (b.get_mut(at..at + 18), digits.get(from..from + 18)) {
+        dst.copy_from_slice(src);
+    }
+}
+
+/// Sixteen `0`s to `b` at `at`.
+#[inline(always)]
+fn zeros16(b: &mut Text, at: usize) {
+    if let Some(dst) = b.get_mut(at..at + 16) {
+        dst.copy_from_slice(&[b'0'; 16]);
+    }
+}
+
+#[inline(always)]
+fn put(b: &mut Text, at: usize, c: u8) {
+    if let Some(slot) = b.get_mut(at) {
+        *slot = c;
+    }
+}
+
+/// The `nd` digits, laid out as the json gem lays them out, into `b` from
+/// `n`: `n` is left at the text's end, at most 32.
+#[inline(always)]
+fn emit_digits(digits: &Digits, nd: usize, k: i32, neg: bool, b: &mut Text, n: &mut usize) {
+    let nd = nd.min(18);
+    let ndigits = i32::try_from(nd).unwrap_or(0);
     let exp = (k + ndigits - 1).abs();
+    let at = *n;
 
     if k >= 0 && exp < 15 {
-        for &d in digits {
-            put(d);
-        }
-        for _ in 0..k {
-            put(b'0');
-        }
-        /* add a .0 to mark this as a float. */
-        put(b'.');
-        put(b'0');
+        /* The digits, `k` zeros (fewer than 15), and a .0 to mark this as a
+         * float. */
+        let zeros = usize::try_from(k).unwrap_or(0);
+        copy18(b, at, digits, 0);
+        zeros16(b, at + nd);
+        put(b, at + nd + zeros, b'.');
+        put(b, at + nd + zeros + 1, b'0');
+        *n = at + nd + zeros + 2;
         return;
     }
 
@@ -328,68 +355,69 @@ fn emit_digits(digits: &[u8], k: i32, neg: bool, b: &mut [u8; 32], n: &mut usize
     if k < 0 && (k > -7 || exp < 10) {
         let offset = ndigits - k.abs();
         if offset <= 0 {
-            /* fp < 1.0 -> write leading zero */
-            put(b'0');
-            put(b'.');
-            for _ in 0..-offset {
-                put(b'0');
-            }
-            for &d in digits {
-                put(d);
-            }
+            /* fp < 1.0 -> write leading zero; fewer than 10 zeros follow
+             * the point. */
+            let zeros = usize::try_from(-offset).unwrap_or(0);
+            put(b, at, b'0');
+            put(b, at + 1, b'.');
+            zeros16(b, at + 2);
+            copy18(b, at + 2 + zeros, digits, 0);
+            *n = at + 2 + zeros + nd;
         } else {
             /* fp > 1.0 */
-            let o = usize::try_from(offset).unwrap_or(0).min(digits.len());
-            for &d in &digits[..o] {
-                put(d);
-            }
-            put(b'.');
-            for &d in &digits[o..] {
-                put(d);
-            }
+            let o = usize::try_from(offset).unwrap_or(0).min(nd);
+            copy18(b, at, digits, 0);
+            put(b, at + o, b'.');
+            copy18(b, at + o + 1, digits, o);
+            *n = at + nd + 1;
         }
         return;
     }
 
     /* write decimal w/ scientific notation */
-    let keep = usize::try_from(ndigits.min(18 - i32::from(neg))).unwrap_or(0);
-    let digits = &digits[..keep.min(digits.len())];
-    let ndigits = i32::try_from(digits.len()).unwrap_or(0);
-    if let Some(first) = digits.first() {
-        put(*first);
+    let keep = usize::try_from(ndigits.min(18 - i32::from(neg)))
+        .unwrap_or(0)
+        .min(nd);
+    let ndigits = i32::try_from(keep).unwrap_or(0);
+    let mut at = at;
+    if keep > 0 {
+        put(b, at, digits.first().copied().unwrap_or(b'0'));
+        at += 1;
     }
-    if digits.len() > 1 {
-        put(b'.');
-        for &d in &digits[1..] {
-            put(d);
-        }
+    if keep > 1 {
+        put(b, at, b'.');
+        copy18(b, at + 1, digits, 1);
+        at += keep;
     }
-    put(b'e');
-    put(if k + ndigits - 1 < 0 { b'-' } else { b'+' });
+    put(b, at, b'e');
+    put(b, at + 1, if k + ndigits - 1 < 0 { b'-' } else { b'+' });
+    at += 2;
 
     let mut exp = exp;
     let mut cent = 0;
     let digit = |v: i32| b'0' + u8::try_from(v.rem_euclid(10)).unwrap_or(0);
     if exp > 99 {
         cent = exp / 100;
-        put(digit(cent));
+        put(b, at, digit(cent));
+        at += 1;
         exp -= cent * 100;
     }
     if exp > 9 {
         let dec = exp / 10;
-        put(digit(dec));
+        put(b, at, digit(dec));
+        at += 1;
         exp -= dec * 10;
     } else if cent != 0 {
-        put(b'0');
+        put(b, at, b'0');
+        at += 1;
     }
-    put(digit(exp % 10));
+    put(b, at, digit(exp % 10));
+    *n = at + 1;
 }
 
-/// `d`, finite, as the json gem writes it, appended to `out` (at most 32
-/// bytes; the caller reserved them). A NaN or an infinity is the caller's:
-/// the json gem writes those with `Float#to_s`, or refuses them.
+/// `d` as the json gem writes it, appended to `out`: at most 32 bytes.
 pub fn write(d: f64, out: &mut Vec<u8>) {
-    let mut b = [0u8; 32];
+    let mut b: Text = [0u8; 64];
     let mut n = 0usize;
     let bits = d.to_bits();
     let neg = bits & SIGNMASK != 0;
@@ -401,11 +429,15 @@ pub fn write(d: f64, out: &mut Vec<u8>) {
         b[n..n + 3].copy_from_slice(b"0.0");
         n += 3;
     } else {
-        let mut digits = [0u8; 18];
+        let mut digits: Digits = [b'0'; 40];
         let (nd, k) = grisu2(bits, &mut digits);
-        emit_digits(&digits[..nd.min(18)], k, neg, &mut b, &mut n);
+        emit_digits(&digits, nd, k, neg, &mut b, &mut n);
     }
-    out.extend_from_slice(&b[..n.min(32)]);
+    /* All 32 bytes the text may take, then cut to the text: a copy of a
+     * width the compiler knows, not a call. */
+    let len = out.len();
+    out.extend_from_slice(&b[..32]);
+    out.truncate(len + n.min(32));
 }
 
 #[cfg(test)]
@@ -528,7 +560,7 @@ mod speed {
         for _ in 0..rounds {
             let t = std::time::Instant::now();
             for &d in &ds {
-                let mut digits = [0u8; 18];
+                let mut digits: super::Digits = [0u8; 40];
                 std::hint::black_box(super::grisu2(d.to_bits(), &mut digits));
             }
             g = g.min(t.elapsed().as_nanos() as f64 / ds.len() as f64);
