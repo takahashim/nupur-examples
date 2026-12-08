@@ -301,6 +301,11 @@ impl<'a> Generator<'a> {
             Kind::Fixnum(n) => self.fixnum(n),
             Kind::Float(f) => self.float(f.to_f64()),
             Kind::String(s) => self.plain_string(v, s, k),
+            /* A container of the builtin class by its own writer, straight
+             * from here: through [`Self::nested`], which holds every other
+             * kind's writing too, each paid for that frame as well. */
+            Kind::Array(a) if v.has_class(self.ruby.class_array()) => self.array(a),
+            Kind::Hash(h) if v.has_class(self.ruby.class_hash()) => self.object(h),
             _ => self.nested(v, k),
         }
     }
@@ -613,6 +618,7 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     fn array(&mut self, a: RArray) -> Result<(), Error> {
         let opts = self.opts;
         let depth = self.enter()?;
@@ -679,6 +685,7 @@ impl<'a> Generator<'a> {
         }
     }
 
+    #[inline(never)]
     fn object(&mut self, h: RHash) -> Result<(), Error> {
         let Some((depth, opened)) = self.object_open(h.is_empty())? else {
             return Ok(());
