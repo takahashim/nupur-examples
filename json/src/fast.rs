@@ -8,6 +8,9 @@ use nupur::build::{Machine, Op, Program, Stopped};
 
 /// Ops gathered before a run.
 const OPS: usize = 256;
+/// Values that need no making gathered before a run: a document holds
+/// more of them than of the values a step makes.
+const VALS: usize = 512;
 /// The machine's stack: BATCH-sized runs for some thirty levels.
 const MSTACK: usize = 1024;
 /// Hashes open at once, as the machine allows.
@@ -42,7 +45,7 @@ pub(super) struct Emit<'s, 'r, 'm> {
     #[cfg(feature = "gc_probe")]
     ruby: &'r Ruby,
     m: &'m mut Machine<'r, MSTACK>,
-    ops: &'m mut Program<'s, OPS>,
+    ops: &'m mut Program<'s, OPS, VALS>,
     /// The machine's stack height once every op so far has run.
     height: usize,
     nopen: usize,
@@ -52,7 +55,7 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     pub(super) fn new(
         _ruby: &'r Ruby,
         m: &'m mut Machine<'r, MSTACK>,
-        ops: &'m mut Program<'s, OPS>,
+        ops: &'m mut Program<'s, OPS, VALS>,
     ) -> Emit<'s, 'r, 'm> {
         Emit {
             #[cfg(feature = "gc_probe")]
@@ -73,6 +76,24 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
         Ok(())
     }
 
+    /// A value that needs no making - a literal, a number, a key made
+    /// before - pushed: kept by the program as it is, which is a store,
+    /// where a step for it was written here and read back by the machine.
+    #[inline(always)]
+    fn value(&mut self, v: Value) -> Result<(), Back> {
+        if self.height + 1 >= MSTACK {
+            return Err(Back::Again);
+        }
+        self.height += 1;
+        if !self.ops.value(v) {
+            /* The program holds all the values it can: run it, and this
+             * one is the next program's first. */
+            self.run()?;
+            self.ops.value(v);
+        }
+        Ok(())
+    }
+
     /// An op that pushes one value.
     #[inline(always)]
     fn push(&mut self, op: Op<'s>) -> Result<(), Back> {
@@ -86,7 +107,7 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     fn run(&mut self) -> Result<(), Back> {
         #[cfg(feature = "gc_probe")]
         crate::probe::tick(self.ruby);
-        let ran = self.m.run(self.ops.steps());
+        let ran = self.m.run(&*self.ops);
         self.ops.clear();
         match ran? {
             None => Ok(()),
@@ -133,7 +154,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             Some(b'f') => (b"false", ruby.qfalse()),
             Some(b'-' | b'0'..=b'9') => {
                 let v = self.number()?;
-                return e.push(Op::Value(v));
+                return e.value(v);
             }
             Some(b'"') => {
                 let t = self.string()?;
@@ -147,7 +168,7 @@ impl<'a, const V: usize> Parser<'a, V> {
                     });
                 }
                 let v = self.make_string(t)?;
-                return e.push(Op::Value(v));
+                return e.value(v);
             }
             _ => return self.fast_other(depth, e),
         };
@@ -155,7 +176,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             return self.fast_other(depth, e);
         }
         self.pos += word.len();
-        e.push(Op::Value(v))
+        e.value(v)
     }
 
     #[inline(never)]
@@ -165,7 +186,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             Some(b'[') => self.fast_array(depth + 1, e),
             _ => {
                 let v = self.value(depth)?;
-                e.push(Op::Value(v))
+                e.value(v)
             }
         }
     }
@@ -261,21 +282,20 @@ impl<'a, const V: usize> Parser<'a, V> {
              * run, not by a protected call of its own: most of a document's
              * distinct keys are seen once. The cache marks it seen; seen
              * again, it is made here and kept. */
-            let op = match (t, found) {
-                (_, Found::Key(k)) => Op::Value(k.value()),
+            match (t, found) {
+                (_, Found::Key(k)) => e.value(k.value())?,
                 (Text::Input(a, b), Found::Miss(i)) => {
                     self.keys.put(i, a, b, None);
                     let s: &'a [u8] = self.s;
                     let bytes = s.get(a..b).unwrap_or_default();
-                    if self.opts.symbolize_names {
+                    e.push(if self.opts.symbolize_names {
                         Op::Symbol(bytes)
                     } else {
                         Op::Interned(bytes)
-                    }
+                    })?;
                 }
-                _ => Op::Value(self.make_key_found(t, found)?.value()),
-            };
-            e.push(op)?;
+                _ => e.value(self.make_key_found(t, found)?.value())?,
+            }
             self.skip_ws()?;
             if self.peek() != Some(b':') {
                 return Err(self.error_here("expected ':' after object key").into());
