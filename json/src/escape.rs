@@ -120,7 +120,32 @@ fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
 /// fallibly as it goes - the string's length up front, twelve more bytes
 /// for each escape - so a failed allocation is `Err`, never an abort, and
 /// no string reserves six times its length at once.
+#[inline(always)]
 pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
+    /* A string of at most 14 bytes with nothing to escape, the common key
+     * and value: its quotes put around it in a register, and all of it
+     * stored as one block. Inlined into the caller: the rest is a function
+     * of its own, whose frame a short string does not pay for. */
+    if s.len() <= 14 && out.capacity() - out.len() >= 16 {
+        let set = &SETS[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)];
+        if let Some(block) = crate::bytes::plain_block(s, set) {
+            let n = s.len();
+            let close = u32::try_from(8 * (n + 1)).unwrap_or(0);
+            let quoted =
+                (u128::from_le_bytes(block) << 8) | u128::from(b'"') | (u128::from(b'"') << close);
+            let at = out.len();
+            out.extend_from_slice(&quoted.to_le_bytes());
+            out.truncate(at + n + 2);
+            return Ok(());
+        }
+    }
+    write_quoted_long(s, mode, out)
+}
+
+/// [`write_quoted`], for a string longer than a block or with a byte to
+/// escape.
+#[inline(never)]
+fn write_quoted_long(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
     out.try_reserve(s.len().saturating_add(2)).map_err(|_| ())?;
     out.push(b'"');
     let mut run = 0;

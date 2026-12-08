@@ -126,24 +126,51 @@ pub fn find(s: &[u8], from: usize, set: &ByteSet) -> usize {
     }
 }
 
-/// `b` (shorter than sixteen bytes) in a block, the lanes past it spaces:
-/// copied by fixed-size loads that may overlap, not a copy of its length.
+/// `b` (shorter than sixteen bytes) in a block, the lanes past it zero: put
+/// together in registers, from loads that may overlap. A block filled by
+/// small stores and then loaded whole waits for the stores to land, which
+/// cost a short string more than its scan.
 #[inline(always)]
 fn padded(b: &[u8]) -> [u8; 16] {
     let n = b.len();
-    let mut buf = [b' '; 16];
-    if n >= 8 {
-        buf[..8].copy_from_slice(&b[..8]);
-        buf[n - 8..n].copy_from_slice(&b[n - 8..]);
-    } else if n >= 4 {
-        buf[..4].copy_from_slice(&b[..4]);
-        buf[n - 4..n].copy_from_slice(&b[n - 4..]);
-    } else if n > 0 {
-        buf[0] = b[0];
-        buf[n / 2] = b[n / 2];
-        buf[n - 1] = b[n - 1];
+    let v: u128 = if let (Some(lo), Some(hi)) = (b.first_chunk::<8>(), b.last_chunk::<8>()) {
+        u128::from(u64::from_le_bytes(*lo))
+            | u128::from(u64::from_le_bytes(*hi))
+                .checked_shl(lane_bits8(n.saturating_sub(8)))
+                .unwrap_or(0)
+    } else if let (Some(lo), Some(hi)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+        u128::from(
+            u64::from(u32::from_le_bytes(*lo))
+                | (u64::from(u32::from_le_bytes(*hi)) << lane_bits8(n - 4)),
+        )
+    } else if let (Some(&first), Some(&mid), Some(&last)) = (b.first(), b.get(n / 2), b.last()) {
+        u128::from(
+            u32::from(first)
+                | (u32::from(mid) << lane_bits8(n / 2))
+                | (u32::from(last) << lane_bits8(n - 1)),
+        )
+    } else {
+        0
+    };
+    v.to_le_bytes()
+}
+
+/// The bits `k` bytes take.
+#[inline(always)]
+fn lane_bits8(k: usize) -> u32 {
+    u32::try_from(k * 8).unwrap_or(u32::MAX)
+}
+
+/// `s` as a block, zero past its bytes, when it is shorter than sixteen
+/// bytes and none of them is in `set`: a short string with nothing to
+/// escape, for a writer that puts it out as the block it is.
+#[inline(always)]
+pub fn plain_block(s: &[u8], set: &ByteSet) -> Option<[u8; 16]> {
+    if s.len() >= 16 {
+        return None;
     }
-    buf
+    let block = padded(s);
+    (Probe::new(set).mask(&block) & lanes_below(s.len()) == 0).then_some(block)
 }
 
 /// The lanes from `k` on, and the first `n`, of a block's mask (`k`, `n`
