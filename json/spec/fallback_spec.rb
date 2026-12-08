@@ -30,6 +30,15 @@ RSpec.describe "NupurJSON.generate outside strict mode" do
     same({ sym: :val })
   end
 
+  it "writes a key again as it is now, when a to_json changed it" do
+    key = +"k"
+    grow = Object.new
+    grow.define_singleton_method(:to_json) { |*| key << "!"; "1" }
+    h = {}.compare_by_identity
+    h[key] = grow
+    expect(NupurJSON.generate([h, h, { k: 1 }, { k: 2 }])).to eq('[{"k":1},{"k!":1},{"k":1},{"k":2}]')
+  end
+
   it "takes a subclass's or a singleton's own to_json, as json does" do
     s = +"s"
     def s.to_json(*) = '"S"'

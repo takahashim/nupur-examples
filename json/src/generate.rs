@@ -68,6 +68,94 @@ pub struct Generator<'a> {
     stack_low: fn() -> bool,
     /// The tape recorded beside the text, for `Document.new`.
     rec: Option<crate::tape::Record>,
+    /// Keys written so far, as written: see [`KeyCache`].
+    keys: KeyCache,
+}
+
+/// The keys one `generate` has written, each kept with its text as written
+/// (quoted and escaped, in `text`): a document repeats its keys, and a hit
+/// is one copy. Keyed by the key's identity - a frozen String or a Symbol
+/// never changes, so the same object writes the same text - and only a
+/// frozen plain String or a Symbol is kept, never one whose `to_s` is
+/// called. The keys are held here, in the generator, which is a
+/// local of the call: on the stack, where the GC's scan sees and pins them,
+/// so none is freed or moved and its identity taken by another meanwhile.
+/// Two ways a set, the one used last first, as the parser's cache.
+struct KeyCache {
+    keys: [Option<Value>; KEY_SLOTS],
+    /// Where each key's text is in `text`, its length, and whether it is a
+    /// Symbol (for `KeyKinds`).
+    spans: [(u32, u32, bool); KEY_SLOTS],
+    text: Vec<u8>,
+}
+
+const KEY_SET_BITS: u32 = 7;
+const KEY_SLOTS: usize = 2 << KEY_SET_BITS;
+/// The longest key text kept, and the most text kept in all.
+const KEY_MAX: usize = 64;
+const KEY_TEXT_MAX: usize = 16 << 10;
+
+impl KeyCache {
+    fn new() -> KeyCache {
+        KeyCache {
+            keys: [None; KEY_SLOTS],
+            spans: [(0, 0, false); KEY_SLOTS],
+            text: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn set(k: Value) -> usize {
+        usize::try_from(k.identity_hash() >> (64 - KEY_SET_BITS)).unwrap_or(0) * 2
+    }
+
+    /// The text written for `k`, and whether it is a Symbol.
+    #[inline]
+    fn get(&mut self, k: Value) -> Option<(&[u8], bool)> {
+        let i = Self::set(k);
+        let way = if self.keys.get(i).copied().flatten().is_some_and(|c| c.is(k)) {
+            i
+        } else if self
+            .keys
+            .get(i + 1)
+            .copied()
+            .flatten()
+            .is_some_and(|c| c.is(k))
+        {
+            self.keys.swap(i, i + 1);
+            self.spans.swap(i, i + 1);
+            i
+        } else {
+            return None;
+        };
+        let &(at, len, sym) = self.spans.get(way)?;
+        let text = self
+            .text
+            .get(at as usize..(at as usize).checked_add(len as usize)?)?;
+        Some((text, sym))
+    }
+
+    /// Keep `written`, the text just written for `k`.
+    fn put(&mut self, k: Value, written: &[u8], sym: bool) {
+        if written.len() > KEY_MAX || self.text.len() + written.len() > KEY_TEXT_MAX {
+            return;
+        }
+        let (Ok(at), Ok(len)) = (u32::try_from(self.text.len()), u32::try_from(written.len()))
+        else {
+            return;
+        };
+        if self.text.try_reserve(written.len()).is_err() {
+            return;
+        }
+        self.text.extend_from_slice(written);
+        let i = Self::set(k);
+        self.keys.swap(i, i + 1);
+        self.spans.swap(i, i + 1);
+        if let (Some(key), Some(span)) = (self.keys.get_mut(i), self.spans.get_mut(i)) {
+            *key = Some(k);
+            *span = (at, len, sym);
+        }
+    }
 }
 
 /// A recorder's refusal, as the generator raises it.
@@ -84,6 +172,7 @@ impl<'a> Generator<'a> {
             depth: opts.depth,
             stack_low: nupur::stack::stack_probe(ruby),
             rec: None,
+            keys: KeyCache::new(),
         }
     }
 
@@ -528,8 +617,7 @@ impl<'a> Generator<'a> {
                 self.put(&opts.object_nl)?;
             }
             self.put_indent(depth)?;
-            let key = self.key(k, &mut kinds)?;
-            self.string(key)?;
+            self.write_key(k, &mut kinds)?;
             if !opts.space_before.is_empty() {
                 self.put(&opts.space_before)?;
             }
@@ -550,6 +638,36 @@ impl<'a> Generator<'a> {
         }
         self.put(b"}")?;
         self.closed(opened, pairs)
+    }
+
+    /// The key `k`, quoted: from the cache when it was written before (and
+    /// no tape is recorded, which wants each string noted).
+    #[inline]
+    fn write_key(&mut self, k: Value, kinds: &mut KeyKinds) -> Result<(), Error> {
+        if self.rec.is_some() {
+            let key = self.key(k, kinds)?;
+            return self.string(key);
+        }
+        if let Some((text, sym)) = self.keys.get(k) {
+            kinds.note(sym);
+            self.out.try_reserve(text.len()).map_err(|_| no_memory())?;
+            self.out.extend_from_slice(text);
+            return Ok(());
+        }
+        let ruby = self.ruby;
+        /* A frozen String only: a Hash compared by identity keeps its
+         * String keys as they are, which a `to_json` could change. */
+        let plain = k.has_class(ruby.class_string()) && k.is_frozen();
+        let sym = Symbol::from_value(k).is_some();
+        let key = self.key(k, kinds)?;
+        let start = self.out.len();
+        self.string(key)?;
+        if plain || sym {
+            if let Some(written) = self.out.get(start..) {
+                self.keys.put(k, written, sym);
+            }
+        }
+        Ok(())
     }
 
     /// A key's String. A String's own - a subclass's read as its bytes in
