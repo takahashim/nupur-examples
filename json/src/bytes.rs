@@ -4,10 +4,10 @@
 //!
 //! Ruby-free. The vector paths are the baseline of their
 //! target - NEON on aarch64, SSE2 on x86_64, both always present there - so
-//! nothing is detected at run time; elsewhere the scan is eight bytes at a
-//! time in plain Rust. The one `unsafe` per path is the 16-byte load, whose
-//! bounds the loop condition holds; the tests hold every path to the scalar
-//! definition, byte for byte, over random input.
+//! nothing is detected at run time; elsewhere a block is read a byte at a
+//! time. The one `unsafe` per path is the load of a 16-byte array; the
+//! tests hold the scan to the scalar definition, byte for byte, over random
+//! input.
 
 #![allow(unsafe_code)]
 
@@ -19,8 +19,12 @@ pub struct ByteSet {
     eq: [u8; 4],
     n_eq: usize,
     high: bool,
-    /// Every byte's membership, for the bytes outside a whole block: one
-    /// load a byte, as a scanner of short text needs.
+    /// Every byte's membership, one load a byte: the scan of a target with
+    /// no vector path, and the tests'.
+    #[cfg_attr(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        allow(dead_code, reason = "read by the scan of other targets, and by tests")
+    )]
     table: [bool; 256],
 }
 
@@ -75,6 +79,10 @@ impl ByteSet {
 
     /// Whether `b` is in the set.
     #[inline(always)]
+    #[cfg_attr(
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        allow(dead_code, reason = "the scan of other targets, and tests")
+    )]
     pub fn contains(&self, b: u8) -> bool {
         self.table[usize::from(b)]
     }
@@ -82,70 +90,162 @@ impl ByteSet {
 
 /// The first index from `from` whose byte is in `set`, or `s.len()` when
 /// none is (and `from` past the end answers `s.len()`).
+///
+/// Sixteen bytes at a time, the tail too: the last sixteen bytes of `s`
+/// read again with the lanes already passed masked off, or - when all of
+/// `s` is shorter - its bytes in a block of their own. A short string, the
+/// common one, is one block and no loop a byte.
 #[inline(always)]
 pub fn find(s: &[u8], from: usize, set: &ByteSet) -> usize {
-    let mut i = from.min(s.len());
-    i = vector_skip(s, i, set);
-    while let Some(&b) = s.get(i) {
-        if set.contains(b) {
-            return i;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Past every whole 16-byte block from `i` that holds no byte of `set`; the
-/// index of the first block that does (or of the tail), to finish byte by
-/// byte.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn vector_skip(s: &[u8], mut i: usize, set: &ByteSet) -> usize {
-    use core::arch::aarch64::*;
-    // SAFETY: NEON is part of every aarch64 target Rust supports; these
-    // broadcast a byte into a register.
-    let (below, e0, e1, e2, e3, high) = unsafe {
-        (
-            vdupq_n_u8(set.below),
-            vdupq_n_u8(set.eq[0]),
-            vdupq_n_u8(set.eq[1]),
-            vdupq_n_u8(set.eq[2]),
-            vdupq_n_u8(set.eq[3]),
-            vdupq_n_u8(if set.high { 0x80 } else { 0xff }),
-        )
-    };
-    let any_eq = set.n_eq > 0;
-    let high_on = set.high;
-    while i + 16 <= s.len() {
-        // SAFETY: `i + 16 <= s.len()`, so the 16 bytes at `i` are in `s`;
-        // `vld1q_u8` takes any alignment. The rest is register arithmetic.
-        let hit = unsafe {
-            let v = vld1q_u8(s.as_ptr().add(i));
-            let mut m = vcltq_u8(v, below);
-            if any_eq {
-                m = vorrq_u8(m, vceqq_u8(v, e0));
-                m = vorrq_u8(m, vceqq_u8(v, e1));
-                m = vorrq_u8(m, vceqq_u8(v, e2));
-                m = vorrq_u8(m, vceqq_u8(v, e3));
-            }
-            if high_on {
-                m = vorrq_u8(m, vcgeq_u8(v, high));
-            }
-            vmaxvq_u8(m) != 0
-        };
-        if hit {
-            return i;
+    let len = s.len();
+    let mut i = from.min(len);
+    let probe = Probe::new(set);
+    while let Some(block) = s.get(i..i + 16).and_then(|b| <&[u8; 16]>::try_from(b).ok()) {
+        let m = probe.mask(block);
+        if m != 0 {
+            return i + first_lane(m);
         }
         i += 16;
     }
-    i
+    if i == len {
+        return len;
+    }
+    if let Some(off) = len.checked_sub(16) {
+        let Some(block) = s.get(off..).and_then(|b| <&[u8; 16]>::try_from(b).ok()) else {
+            return len;
+        };
+        let m = probe.mask(block) & lanes_from(i - off);
+        return if m != 0 { off + first_lane(m) } else { len };
+    }
+    let rest = s.get(i..).unwrap_or_default();
+    let m = probe.mask(&padded(rest)) & lanes_below(rest.len());
+    if m != 0 {
+        i + first_lane(m)
+    } else {
+        len
+    }
+}
+
+/// `b` (shorter than sixteen bytes) in a block, the lanes past it spaces:
+/// copied by fixed-size loads that may overlap, not a copy of its length.
+#[inline(always)]
+fn padded(b: &[u8]) -> [u8; 16] {
+    let n = b.len();
+    let mut buf = [b' '; 16];
+    if n >= 8 {
+        buf[..8].copy_from_slice(&b[..8]);
+        buf[n - 8..n].copy_from_slice(&b[n - 8..]);
+    } else if n >= 4 {
+        buf[..4].copy_from_slice(&b[..4]);
+        buf[n - 4..n].copy_from_slice(&b[n - 4..]);
+    } else if n > 0 {
+        buf[0] = b[0];
+        buf[n / 2] = b[n / 2];
+        buf[n - 1] = b[n - 1];
+    }
+    buf
+}
+
+/// The lanes from `k` on, and the first `n`, of a block's mask (`k`, `n`
+/// below 16).
+#[inline(always)]
+fn lanes_from(k: usize) -> u64 {
+    u64::MAX.checked_shl(lane_shift(k)).unwrap_or(0)
+}
+
+#[inline(always)]
+fn lanes_below(n: usize) -> u64 {
+    !lanes_from(n)
+}
+
+#[inline(always)]
+fn lane_shift(k: usize) -> u32 {
+    u32::try_from(k * LANE_BITS).unwrap_or(u32::MAX)
+}
+
+/// The first lane set in a block's mask, which is not 0.
+#[inline(always)]
+fn first_lane(m: u64) -> usize {
+    usize::try_from(m.trailing_zeros()).unwrap_or(0) / LANE_BITS
+}
+
+/// The bits of a block's mask a lane takes.
+#[cfg(target_arch = "aarch64")]
+const LANE_BITS: usize = 4;
+#[cfg(not(target_arch = "aarch64"))]
+const LANE_BITS: usize = 1;
+
+/// A set's bytes broadcast into vectors, once a scan, and the test of a
+/// block against them: lane `k` of the mask the bits from `k * LANE_BITS`,
+/// all set when the byte is in the set.
+#[cfg(target_arch = "aarch64")]
+struct Probe {
+    below: core::arch::aarch64::uint8x16_t,
+    eq: [core::arch::aarch64::uint8x16_t; 4],
+    any_eq: bool,
+    high: bool,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Probe {
+    #[inline(always)]
+    fn new(set: &ByteSet) -> Probe {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is part of every aarch64 target Rust supports; these
+        // broadcast a byte into a register.
+        unsafe {
+            Probe {
+                below: vdupq_n_u8(set.below),
+                eq: [
+                    vdupq_n_u8(set.eq[0]),
+                    vdupq_n_u8(set.eq[1]),
+                    vdupq_n_u8(set.eq[2]),
+                    vdupq_n_u8(set.eq[3]),
+                ],
+                any_eq: set.n_eq > 0,
+                high: set.high,
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn mask(&self, b: &[u8; 16]) -> u64 {
+        use core::arch::aarch64::*;
+        // SAFETY: the load reads the sixteen bytes of `b`, at any alignment;
+        // the rest is register arithmetic.
+        unsafe {
+            let v = vld1q_u8(b.as_ptr());
+            let mut m = vcltq_u8(v, self.below);
+            if self.any_eq {
+                m = vorrq_u8(m, vceqq_u8(v, self.eq[0]));
+                m = vorrq_u8(m, vceqq_u8(v, self.eq[1]));
+                m = vorrq_u8(m, vceqq_u8(v, self.eq[2]));
+                m = vorrq_u8(m, vceqq_u8(v, self.eq[3]));
+            }
+            if self.high {
+                m = vorrq_u8(m, vcgeq_u8(v, vdupq_n_u8(0x80)));
+            }
+            /* Each lane narrowed to four bits: a 64-bit mask, lane by lane. */
+            let nibbles = vshrn_n_u16(vreinterpretq_u16_u8(m), 4);
+            vget_lane_u64(vreinterpret_u64_u8(nibbles), 0)
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline]
+struct Probe {
+    bias: core::arch::x86_64::__m128i,
+    below: core::arch::x86_64::__m128i,
+    eq: [core::arch::x86_64::__m128i; 4],
+    any_eq: bool,
+    high: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
 #[allow(
     clippy::cast_possible_wrap,
-    reason = "SSE2 takes bytes as i8: the bits are the byte's, reinterpreted"
+    clippy::cast_sign_loss,
+    reason = "SSE2 takes bytes as i8, and answers its mask as i32: the bits are the same"
 )]
 #[cfg_attr(
     dylint_lib = "nupur_lints",
@@ -154,65 +254,74 @@ fn vector_skip(s: &[u8], mut i: usize, set: &ByteSet) -> usize {
         reason = "a byte reinterpreted as SSE2's i8 lane, bit for bit"
     )
 )]
-fn vector_skip(s: &[u8], mut i: usize, set: &ByteSet) -> usize {
-    use core::arch::x86_64::*;
-    /* SSE2 compares are signed, so "below" and "high" are asked of the
-     * bytes shifted by 0x80 (an unsigned compare made signed). */
-    // SAFETY: SSE2 is part of every x86_64 target; these broadcast a byte.
-    let (bias, below, e0, e1, e2, e3) = unsafe {
-        (
-            _mm_set1_epi8(i8::MIN),
-            _mm_set1_epi8((set.below ^ 0x80) as i8),
-            _mm_set1_epi8(set.eq[0] as i8),
-            _mm_set1_epi8(set.eq[1] as i8),
-            _mm_set1_epi8(set.eq[2] as i8),
-            _mm_set1_epi8(set.eq[3] as i8),
-        )
-    };
-    let any_eq = set.n_eq > 0;
-    let high_on = set.high;
-    while i + 16 <= s.len() {
-        // SAFETY: `i + 16 <= s.len()`, so the 16 bytes at `i` are in `s`;
-        // `_mm_loadu_si128` takes any alignment.
-        let hit = unsafe {
-            let v = _mm_loadu_si128(s.as_ptr().add(i).cast::<__m128i>());
-            let biased = _mm_xor_si128(v, bias);
-            let mut m = _mm_cmplt_epi8(biased, below);
-            if any_eq {
-                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, e0));
-                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, e1));
-                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, e2));
-                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, e3));
+impl Probe {
+    /* SSE2 compares are signed, so "below" is asked of the bytes shifted
+     * by 0x80 (an unsigned compare made signed). */
+    #[inline(always)]
+    fn new(set: &ByteSet) -> Probe {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is part of every x86_64 target; these broadcast a byte.
+        unsafe {
+            Probe {
+                bias: _mm_set1_epi8(i8::MIN),
+                below: _mm_set1_epi8((set.below ^ 0x80) as i8),
+                eq: [
+                    _mm_set1_epi8(set.eq[0] as i8),
+                    _mm_set1_epi8(set.eq[1] as i8),
+                    _mm_set1_epi8(set.eq[2] as i8),
+                    _mm_set1_epi8(set.eq[3] as i8),
+                ],
+                any_eq: set.n_eq > 0,
+                high: set.high,
             }
-            if high_on {
+        }
+    }
+
+    #[inline(always)]
+    fn mask(&self, b: &[u8; 16]) -> u64 {
+        use core::arch::x86_64::*;
+        // SAFETY: the load reads the sixteen bytes of `b`, at any alignment;
+        // the rest is register arithmetic.
+        unsafe {
+            let v = _mm_loadu_si128(b.as_ptr().cast::<__m128i>());
+            let mut m = _mm_cmplt_epi8(_mm_xor_si128(v, self.bias), self.below);
+            if self.any_eq {
+                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, self.eq[0]));
+                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, self.eq[1]));
+                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, self.eq[2]));
+                m = _mm_or_si128(m, _mm_cmpeq_epi8(v, self.eq[3]));
+            }
+            if self.high {
                 /* A byte from 0x80 up has its top bit set. */
                 m = _mm_or_si128(m, v);
             }
-            _mm_movemask_epi8(m) != 0
-        };
-        if hit {
-            return i;
+            u64::from(_mm_movemask_epi8(m) as u32 & 0xffff)
         }
-        i += 16;
     }
-    i
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-#[inline]
-fn vector_skip(s: &[u8], i: usize, set: &ByteSet) -> usize {
-    swar_skip(s, i, set)
+struct Probe<'s>(&'s ByteSet);
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+impl<'s> Probe<'s> {
+    #[inline(always)]
+    fn new(set: &'s ByteSet) -> Probe<'s> {
+        Probe(set)
+    }
+
+    #[inline(always)]
+    fn mask(&self, b: &[u8; 16]) -> u64 {
+        b.iter().enumerate().fold(
+            0,
+            |m, (k, &c)| if self.0.contains(c) { m | 1 << k } else { m },
+        )
+    }
 }
 
-/// [`vector_skip`] eight bytes at a time in plain Rust: the path of every
-/// other target, compiled everywhere so the tests hold it too.
-#[cfg_attr(
-    any(target_arch = "aarch64", target_arch = "x86_64"),
-    allow(
-        dead_code,
-        reason = "the vector paths stand in for it here; the tests still run it"
-    )
-)]
+/// Past every whole eight-byte block from `i` that holds no byte of `set`,
+/// in plain Rust: a second definition, which the tests hold [`find`] to.
+#[cfg(test)]
 #[inline]
 fn swar_skip(s: &[u8], mut i: usize, set: &ByteSet) -> usize {
     const ONES: u64 = 0x0101_0101_0101_0101;
