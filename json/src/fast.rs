@@ -148,10 +148,18 @@ impl<'a, const V: usize> Parser<'a, V> {
     #[inline(always)]
     fn fast_value(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         let ruby = self.ruby;
-        let (word, v): (&[u8], Value) = match self.peek() {
-            Some(b'n') => (b"null", ruby.qnil()),
-            Some(b't') => (b"true", ruby.qtrue()),
-            Some(b'f') => (b"false", ruby.qfalse()),
+        /* A literal is told by four of its bytes, loaded as one word: the
+         * four of `null` and `true`, the four after the `f` of `false`. A
+         * slice compared with a slice chosen here was a call to `memcmp`. */
+        let four = |at: usize| {
+            self.s
+                .get(at..at + 4)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        };
+        let (len, v): (usize, Value) = match self.peek() {
+            Some(b'n') if four(self.pos) == Some(*b"null") => (4, ruby.qnil()),
+            Some(b't') if four(self.pos) == Some(*b"true") => (4, ruby.qtrue()),
+            Some(b'f') if four(self.pos + 1) == Some(*b"alse") => (5, ruby.qfalse()),
             Some(b'-' | b'0'..=b'9') => {
                 /* A plain number, read with no frame and made here - a
                  * Fixnum or a flonum is its bits; any other, and one that
@@ -187,10 +195,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             }
             _ => return self.fast_other(depth, e),
         };
-        if self.s.get(self.pos..self.pos + word.len()) != Some(word) {
-            return self.fast_other(depth, e);
-        }
-        self.pos += word.len();
+        self.pos += len;
         e.value(v)
     }
 
