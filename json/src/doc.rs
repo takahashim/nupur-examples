@@ -67,7 +67,14 @@ pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
                 reason = "tape.rs names nothing of Nupur's but bytes::find, which is Ruby-free, and the stack probe, which Nupur hands out for GVL-released bodies"
             )
         )]
+        /* The body is run again when Ruby asked for the thread back and
+         * raised nothing (a wakeup): the copy is the first run's, so a run
+         * after it answers as the interrupted one did. */
+        let mut copy = Some(copy);
         let parsed = nupur::gvl::without_gvl_cancellable(ruby, move |cancel| {
+            let Some(copy) = copy.take() else {
+                return Err(crate::tape::ParseError("parse interrupted"));
+            };
             checked(&copy, check)?;
             crate::tape::parse(copy, probe, Some(cancel))
         })?;
@@ -914,7 +921,7 @@ impl<'a> Build<'a> {
     }
 
     fn object(&mut self, mut i: usize, len: usize) -> Result<Value, Error> {
-        let h = nupur::build::hash(self.ruby)?;
+        let mut h = nupur::build::HashFill::new(self.ruby)?;
         let base = self.top;
         for _ in 0..len {
             let Some(&ke @ (Entry::Str { .. } | Entry::Esc { .. })) = self.tape.entries().get(i)
@@ -927,24 +934,24 @@ impl<'a> Build<'a> {
             let (v, next) = self.value(i + 1)?;
             i = next;
             if self.top + 2 > VSTACK {
-                self.flush_object(h, base)?;
+                self.flush_object(&mut h, base)?;
             }
             if self.top + 2 <= VSTACK {
                 self.stack[self.top] = k;
                 self.stack[self.top + 1] = v;
                 self.top += 2;
             } else {
-                nupur::build::aset(h, k, v)?;
+                h.aset(k, v)?;
             }
         }
-        self.flush_object(h, base)?;
-        Ok(h.as_value())
+        self.flush_object(&mut h, base)?;
+        Ok(h.finish(self.ruby)?.as_value())
     }
 
-    fn flush_object(&mut self, h: nupur::rb::RHash, base: usize) -> Result<(), Error> {
+    fn flush_object(&mut self, h: &mut nupur::build::HashFill, base: usize) -> Result<(), Error> {
         let pairs = self.stack.get(base..self.top).unwrap_or_default();
         if !pairs.is_empty() {
-            nupur::build::hash_insert_pairs(h, pairs)?;
+            h.insert_pairs(pairs)?;
         }
         self.top = base;
         Ok(())

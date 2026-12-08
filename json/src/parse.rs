@@ -9,7 +9,7 @@
 //! valid in its own encoding. Here the whole text is checked as UTF-8 first,
 //! and text that is not is a `ParserError`.
 
-use nupur::rb::{prelude::*, Error, RHash, Ruby, Value};
+use nupur::rb::{prelude::*, Error, Ruby, Value};
 
 use crate::errors::{nesting_error, no_memory, parser_error};
 
@@ -402,11 +402,11 @@ impl<'a> Parser<'a> {
         let ruby = self.ruby;
         let object_start = self.pos;
         self.pos += 1; // '{'
-        let h = nupur::build::hash(ruby)?;
+        let mut h = nupur::build::HashFill::new(ruby)?;
         self.skip_ws()?;
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(self.finish(h.as_value())?);
+            return Ok(self.finish(h.finish(ruby)?.as_value())?);
         }
         self.check_depth(depth)?;
         let base = self.top;
@@ -430,7 +430,7 @@ impl<'a> Parser<'a> {
             expected += 1;
             if batched && self.top + 2 <= VSTACK {
                 if self.top - base == 2 * BATCH {
-                    self.flush_object(h, base, expected - 1)?;
+                    self.flush_object(&mut h, base, expected - 1)?;
                 }
                 self.stack[self.top] = key.value();
                 self.stack[self.top + 1] = v;
@@ -439,9 +439,9 @@ impl<'a> Parser<'a> {
                 /* Pair by pair: to name a duplicate, or with no room left on
                  * the value stack. Anything batched goes in first. */
                 if self.top > base {
-                    self.flush_object(h, base, expected - 1)?;
+                    self.flush_object(&mut h, base, expected - 1)?;
                 }
-                nupur::build::aset(h, key.value(), v)?;
+                h.aset(key.value(), v)?;
                 if !self.opts.allow_duplicate_key && h.len() != expected {
                     if !batched {
                         self.pos = object_start;
@@ -476,17 +476,22 @@ impl<'a> Parser<'a> {
             }
         }
         if self.top > base {
-            self.flush_object(h, base, expected)?;
+            self.flush_object(&mut h, base, expected)?;
         }
-        Ok(self.finish(h.as_value())?)
+        Ok(self.finish(h.finish(ruby)?.as_value())?)
     }
 
     /// The pairs on the value stack from `base` into `h`, which then holds
     /// `expected` keys unless one was a duplicate - refused, unless
     /// `allow_duplicate_key`. The stack is popped back to `base`.
-    fn flush_object(&mut self, h: RHash, base: usize, expected: usize) -> Result<(), ObjectError> {
+    fn flush_object(
+        &mut self,
+        h: &mut nupur::build::HashFill,
+        base: usize,
+        expected: usize,
+    ) -> Result<(), ObjectError> {
         let pairs = self.stack.get(base..self.top).unwrap_or_default();
-        nupur::build::hash_insert_pairs(h, pairs)?;
+        h.insert_pairs(pairs)?;
         self.top = base;
         if !self.opts.allow_duplicate_key && h.len() != expected {
             return Err(Dup);
@@ -670,7 +675,10 @@ impl<'a> Parser<'a> {
                 .map_err(|_| nupur::rb::error::internal_error("a key that is not UTF-8"))?;
             Key::Sym(nupur::build::symbol(self.ruby, name)?)
         } else {
-            Key::Str(nupur::string::interned_utf8_trusting(self.ruby, self.text(t))?)
+            Key::Str(nupur::string::interned_utf8_trusting(
+                self.ruby,
+                self.text(t),
+            )?)
         };
         if let Text::Input(a, b) = t {
             self.keys.put(self.s, a, b, key);
