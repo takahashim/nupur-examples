@@ -1137,17 +1137,34 @@ impl KeyCache {
         }
     }
 
-    /// The first slot of the set `bytes` falls in: FNV-1a, its top bits
-    /// taken after a multiply, which spreads keys that differ in their last
-    /// byte alone.
+    /// The first slot of the set the key at `a..b` of the input `s` falls
+    /// in: its first and last eight bytes (the first alone, masked to its
+    /// length, for a shorter key) and its length, multiplied once, the top
+    /// bits taken. A hash of every byte is a multiply a byte, each waiting
+    /// on the last: it took longer than the rest of a lookup.
     #[inline]
-    fn set(bytes: &[u8]) -> usize {
-        let mut h: u32 = 0x811c_9dc5;
-        for &b in bytes {
-            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-        }
-        let set = h.wrapping_mul(0x9e37_79b1) >> (32 - SET_BITS);
-        usize::try_from(set).unwrap_or(0) * 2
+    fn set(s: &[u8], a: usize, b: usize) -> usize {
+        let len = b - a;
+        let word = |at: usize| -> u64 {
+            let mut w = [0u8; 8];
+            match s.get(at..at + 8) {
+                Some(c) => w.copy_from_slice(c),
+                /* Near the input's end: as much as there is. */
+                None => {
+                    let rest = s.get(at..).unwrap_or_default();
+                    w.iter_mut().zip(rest).for_each(|(d, &c)| *d = c);
+                }
+            }
+            u64::from_le_bytes(w)
+        };
+        let first = word(a);
+        let h = if len >= 8 {
+            first ^ word(b - 8).rotate_left(29)
+        } else {
+            first & (u64::MAX >> (64 - 8 * len))
+        };
+        let h = (h ^ len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        usize::try_from(h >> (64 - SET_BITS)).unwrap_or(0) * 2
     }
 
     /// The key at entry `i`, if it is the key at `a..b` of the input `s`.
@@ -1168,7 +1185,7 @@ impl KeyCache {
         if bytes.is_empty() || bytes.len() > MAX_KEY {
             return Found::Miss;
         }
-        let i = Self::set(bytes);
+        let i = Self::set(s, a, b);
         let k = match self.holds(i, s, a, b) {
             Some(k) => k,
             None => match self.holds(i + 1, s, a, b) {
@@ -1203,7 +1220,7 @@ impl KeyCache {
         let (Ok(ca), Ok(cb)) = (u32::try_from(a), u32::try_from(b)) else {
             return;
         };
-        let i = Self::set(bytes);
+        let i = Self::set(s, a, b);
         /* The set's first entry moves second, its second is dropped. */
         self.entries.swap(i, i + 1);
         self.entries.set(i, (ca, cb, key));
