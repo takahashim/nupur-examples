@@ -75,6 +75,14 @@ RSpec.describe "NupurJSON.generate" do
     expect { NupurJSON.generate(a, max_nesting: 0, strict: true) }.to raise_error(NupurJSON::NestingError)
   end
 
+  it "counts a depth: at the top of the range one deeper without wrapping" do
+    top = 2**64 - 1
+    expect { NupurJSON.generate([1], depth: top) }
+      .to raise_error(NupurJSON::NestingError, /nesting of #{top} /)
+    expect { NupurJSON.generate([1], depth: top, max_nesting: 0) }
+      .to raise_error(NupurJSON::NestingError, /nesting of #{top} /)
+  end
+
   it "refuses in strict mode what json refuses" do
     strict(Object.new)
     strict(1r)

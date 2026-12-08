@@ -232,13 +232,15 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    /// The depth comes from the caller's `depth:` option, up to `u64::MAX`:
+    /// the messages count one deeper saturating.
     #[inline(always)]
     fn enter(&mut self) -> Result<u64, Error> {
         let max = self.opts.max_nesting;
         if max != 0 && self.depth >= max {
             return Err(nesting_error(format_args!(
                 "nesting of {} is too deep. Did you try to serialize objects with circular references?",
-                self.depth + 1
+                self.depth.saturating_add(1)
             )));
         }
         if self.depth >= HARD_DEPTH {
@@ -257,7 +259,7 @@ impl<'a> Generator<'a> {
     fn too_deep_for_stack(&self) -> Error {
         nesting_error(format_args!(
             "nesting of {} is too deep for the native stack",
-            self.depth + 1
+            self.depth.saturating_add(1)
         ))
     }
 

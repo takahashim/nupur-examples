@@ -43,6 +43,14 @@ RSpec.describe "NupurJSON.parse" do
     end
   end
 
+  it "reads a fraction under a 19-digit negative exponent as zero, where json wraps to Infinity" do
+    %w[0.12e-9223372036854775807 -1.25e-9223372036854775807 0.12e-9223372036854775806].each do |t|
+      zero = t.start_with?("-") ? -0.0 : 0.0
+      expect([NupurJSON.parse(t)].pack("D")).to eq([zero].pack("D")), t
+      expect([NupurJSON.load("[#{t}]").to_ruby[0]].pack("D")).to eq([zero].pack("D")), t
+    end
+  end
+
   it "refuses what json refuses in a number" do
     %w[01 -01 1. .5 - -a 1e 1e+ +1 NaN Infinity -Infinity].each { same(_1) }
   end

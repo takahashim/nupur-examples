@@ -961,7 +961,10 @@ impl<'a, const V: usize> Parser<'a, V> {
         }
 
         if let Some(p) = point {
-            exponent -= i64::try_from(mantissa_digits - p).unwrap_or(0);
+            /* Saturating: a 19-digit negative exponent less the fraction's
+             * digits goes past `i64::MIN`, which is "past the low end" as
+             * the sentinel below is. */
+            exponent = exponent.saturating_sub(i64::try_from(mantissa_digits - p).unwrap_or(0));
         }
         let digits_i = i64::try_from(mantissa_digits).unwrap_or(i64::MAX);
         let d = if exponent >= i64::from(i32::MAX) {

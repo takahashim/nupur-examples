@@ -158,6 +158,10 @@ containers from being copied either way.
 
 - **Text that is not UTF-8 is refused by parse.** json passes such bytes
   through and returns a String that is invalid in its own encoding.
+- **A fraction under a 19-digit negative exponent is zero.** In
+  `0.12e-9223372036854775807` the exponent, less the fraction's digits,
+  goes past the low end of a 64-bit integer; json's wraps round to the top,
+  and it answers `Infinity`.
 - **`max_nesting: 0` is still bounded.** json treats 0 as no limit, so a
   cycle overflows the stack. Here the native stack is checked at every
   level, and running out is a `NestingError`.
@@ -180,8 +184,8 @@ Nupur is taken by path from a Nupur checkout beside this repository
 
 ```bash
 bundle install
-bundle exec rake compile
-bundle exec rake spec       # against json 3.1.0
+bundle exec rake compile    # release: no overflow checks, for benchmarks
+bundle exec rake spec       # against json 3.1.0, built with overflow checks on
 bundle exec rake symbols    # only Init_nupur_json and ruby_abi_version exported
 NUPUR_LINTS_EXTENSION=nupur_json cargo dylint --path ../../nupur/lints/nupur_lints --no-deps
 ```
