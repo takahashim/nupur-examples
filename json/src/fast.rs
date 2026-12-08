@@ -64,7 +64,7 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn op(&mut self, op: Op<'s>) -> Result<(), Back> {
         if self.ops.is_full() {
             self.run()?;
@@ -74,7 +74,7 @@ impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
     }
 
     /// An op that pushes one value.
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, op: Op<'s>) -> Result<(), Back> {
         if self.height + 1 >= MSTACK {
             return Err(Back::Again);
@@ -120,10 +120,21 @@ impl<'a, const V: usize> Parser<'a, V> {
         e.finish()
     }
 
+    /// A value: the common scalars here, inlined into each container's
+    /// loop; a container and the rest out of line
+    /// ([`fast_other`](Self::fast_other)), whose frame - the size of the
+    /// general reader's - a scalar no longer pays for.
+    #[inline(always)]
     fn fast_value(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
-        match self.peek() {
-            Some(b'{') => self.fast_object(depth + 1, e),
-            Some(b'[') => self.fast_array(depth + 1, e),
+        let ruby = self.ruby;
+        let (word, v): (&[u8], Value) = match self.peek() {
+            Some(b'n') => (b"null", ruby.qnil()),
+            Some(b't') => (b"true", ruby.qtrue()),
+            Some(b'f') => (b"false", ruby.qfalse()),
+            Some(b'-' | b'0'..=b'9') => {
+                let v = self.number()?;
+                return e.push(Op::Value(v));
+            }
             Some(b'"') => {
                 let t = self.string()?;
                 if let Text::Input(a, b) = t {
@@ -136,8 +147,22 @@ impl<'a, const V: usize> Parser<'a, V> {
                     });
                 }
                 let v = self.make_string(t)?;
-                e.push(Op::Value(v))
+                return e.push(Op::Value(v));
             }
+            _ => return self.fast_other(depth, e),
+        };
+        if self.s.get(self.pos..self.pos + word.len()) != Some(word) {
+            return self.fast_other(depth, e);
+        }
+        self.pos += word.len();
+        e.push(Op::Value(v))
+    }
+
+    #[inline(never)]
+    fn fast_other(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
+        match self.peek() {
+            Some(b'{') => self.fast_object(depth + 1, e),
+            Some(b'[') => self.fast_array(depth + 1, e),
             _ => {
                 let v = self.value(depth)?;
                 e.push(Op::Value(v))
@@ -214,6 +239,11 @@ impl<'a, const V: usize> Parser<'a, V> {
         }
         self.check_depth(depth)?;
         let start = e.height;
+        /* Pairs gathered before they go into the Hash: as many as a quarter
+         * of the stack left, the rest left for what they nest. Ruby rehashes
+         * a Hash whole as a batch goes into one that has keys, so a large
+         * Hash put in by `BATCH` pairs paid a rehash each 32. */
+        let limit = ((MSTACK - start) / 4).max(BATCH);
         let mut opened = false;
         loop {
             self.skip_ws()?;
@@ -223,8 +253,29 @@ impl<'a, const V: usize> Parser<'a, V> {
                 Some(_) => return Err(self.error_with_rest("expected object key, got").into()),
             }
             let t = self.string()?;
-            let key = self.make_key(t)?;
-            e.push(Op::Value(key.value()))?;
+            let found = match t {
+                Text::Input(a, b) => self.keys.get(self.s, a, b),
+                Text::Scratch => Found::Miss,
+            };
+            /* A key seen first is made by the machine, with the rest of the
+             * run, not by a protected call of its own: most of a document's
+             * distinct keys are seen once. The cache marks it seen; seen
+             * again, it is made here and kept. */
+            let op = match (t, found) {
+                (_, Found::Key(k)) => Op::Value(k.value()),
+                (Text::Input(a, b), Found::Miss) => {
+                    self.keys.put(self.s, a, b, None);
+                    let s: &'a [u8] = self.s;
+                    let bytes = s.get(a..b).unwrap_or_default();
+                    if self.opts.symbolize_names {
+                        Op::Symbol(bytes)
+                    } else {
+                        Op::Interned(bytes)
+                    }
+                }
+                _ => Op::Value(self.make_key_found(t, found)?.value()),
+            };
+            e.push(op)?;
             self.skip_ws()?;
             if self.peek() != Some(b':') {
                 return Err(self.error_here("expected ':' after object key").into());
@@ -233,8 +284,8 @@ impl<'a, const V: usize> Parser<'a, V> {
             self.skip_ws()?;
             self.fast_value(depth, e)?;
             let pending = (e.height - start - usize::from(opened)) / 2;
-            if pending == BATCH {
-                let pairs = count(BATCH);
+            if pending == limit {
+                let pairs = count(limit);
                 if opened {
                     e.op(Op::HashExtend { pairs, unique })?;
                 } else {
@@ -285,7 +336,7 @@ impl<'a, const V: usize> Parser<'a, V> {
         self.fast_finish(e)
     }
 
-    #[inline]
+    #[inline(always)]
     fn fast_finish(&mut self, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         if self.opts.freeze {
             e.op(Op::Freeze)?;

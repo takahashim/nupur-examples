@@ -89,7 +89,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             pos: 0,
             guard: nupur::stack::StackGuard::new(ruby),
             scratch: Vec::new(),
-            keys: KeyCache::new(opts.symbolize_names),
+            keys: KeyCache::new(),
             stack: [ruby.qnil(); V],
             top: 0,
             pend: [(0, 0, 0); PEND],
@@ -313,7 +313,19 @@ impl<'a, const V: usize> Parser<'a, V> {
     /// A container at `depth` (1 for the outermost) about to hold a value:
     /// past `max_nesting` it is refused - the json gem counts a container
     /// only once it holds something, so `[[]]` passes `max_nesting: 1`.
+    #[inline(always)]
     fn check_depth(&mut self, depth: u64) -> Result<(), Error> {
+        let max = self.opts.max_nesting;
+        if (max == 0 || depth <= max) && depth <= HARD_DEPTH && !self.guard.low() {
+            return Ok(());
+        }
+        self.too_deep(depth)
+    }
+
+    /// [`check_depth`](Self::check_depth)'s refusal, out of line.
+    #[cold]
+    #[inline(never)]
+    fn too_deep(&mut self, depth: u64) -> Result<(), Error> {
         let max = self.opts.max_nesting;
         if max != 0 && depth > max {
             return Err(nesting_error(format_args!(
@@ -844,10 +856,17 @@ impl<'a, const V: usize> Parser<'a, V> {
     /// cache of its own: a document repeats its keys, and a hit costs no
     /// call into Ruby at all.
     fn make_key(&mut self, t: Text) -> Result<Key, Error> {
-        if let Text::Input(a, b) = t {
-            if let Some(v) = self.keys.get(self.s, a, b) {
-                return Ok(v);
-            }
+        let found = match t {
+            Text::Input(a, b) => self.keys.get(self.s, a, b),
+            Text::Scratch => Found::Miss,
+        };
+        self.make_key_found(t, found)
+    }
+
+    /// [`make_key`](Self::make_key), what the cache holds of it looked up.
+    fn make_key_found(&mut self, t: Text, found: Found) -> Result<Key, Error> {
+        if let Found::Key(k) = found {
+            return Ok(k);
         }
         let key = if self.opts.symbolize_names {
             let name = core::str::from_utf8(self.text(t))
@@ -860,7 +879,10 @@ impl<'a, const V: usize> Parser<'a, V> {
             )?)
         };
         if let Text::Input(a, b) = t {
-            self.keys.put(self.s, a, b, key);
+            match found {
+                Found::Seen(i) => self.keys.fill(i, key),
+                _ => self.keys.put(self.s, a, b, Some(key)),
+            }
         }
         Ok(key)
     }
@@ -1096,12 +1118,12 @@ enum Text {
 /// bytes is not kept.
 ///
 /// Its entries are a `nupur::stack::Table`'s, made without clearing them,
-/// each read only once written. Each key is a Symbol under
-/// `symbolize_names`, else a String: the parse's options say which.
+/// each read only once written.
 struct KeyCache {
-    /// A key's bytes' offsets in the input, and its value.
-    entries: nupur::stack::Table<(u32, u32, Value), SLOTS>,
-    symbols: bool,
+    /// A key's bytes' offsets in the input, and the key, typed as made: a
+    /// hit reads nothing of the object. `None` for a key seen once and not
+    /// made here: the machine made it, with its Hash.
+    entries: nupur::stack::Table<(u32, u32, Option<Key>), SLOTS>,
 }
 
 const SET_BITS: u32 = 7;
@@ -1109,20 +1131,9 @@ const SLOTS: usize = 2 << SET_BITS;
 const MAX_KEY: usize = 48;
 
 impl KeyCache {
-    fn new(symbols: bool) -> KeyCache {
+    fn new() -> KeyCache {
         KeyCache {
             entries: nupur::stack::Table::new(),
-            symbols,
-        }
-    }
-
-    /// `v` typed as the parse makes its keys.
-    #[inline]
-    fn key(&self, v: Value) -> Option<Key> {
-        if self.symbols {
-            nupur::rb::Symbol::from_value(v).map(Key::Sym)
-        } else {
-            nupur::rb::RString::from_value(v).map(Key::Str)
         }
     }
 
@@ -1139,36 +1150,52 @@ impl KeyCache {
         usize::try_from(set).unwrap_or(0) * 2
     }
 
-    /// The key at entry `i`, if it is the key `bytes` of the input `s`.
-    #[inline]
-    fn holds(&self, i: usize, s: &[u8], bytes: &[u8]) -> Option<Value> {
-        let (ca, cb, v) = self.entries.get(i)?;
+    /// The key at entry `i`, if it is the key at `a..b` of the input `s`.
+    #[inline(always)]
+    fn holds(&self, i: usize, s: &[u8], a: usize, b: usize) -> Option<Option<Key>> {
+        let (ca, cb, k) = self.entries.get(i)?;
         let (Ok(ca), Ok(cb)) = (usize::try_from(ca), usize::try_from(cb)) else {
             return None;
         };
-        (cb - ca == bytes.len() && s.get(ca..cb) == Some(bytes)).then_some(v)
+        (cb - ca == b - a && same_bytes(s, ca, a, b - a)).then_some(k)
     }
 
     #[inline]
-    fn get(&mut self, s: &[u8], a: usize, b: usize) -> Option<Key> {
-        let bytes = s.get(a..b)?;
+    fn get(&mut self, s: &[u8], a: usize, b: usize) -> Found {
+        let Some(bytes) = s.get(a..b) else {
+            return Found::Miss;
+        };
         if bytes.is_empty() || bytes.len() > MAX_KEY {
-            return None;
+            return Found::Miss;
         }
         let i = Self::set(bytes);
-        if let Some(v) = self.holds(i, s, bytes) {
-            return self.key(v);
+        let k = match self.holds(i, s, a, b) {
+            Some(k) => k,
+            None => match self.holds(i + 1, s, a, b) {
+                Some(k) => {
+                    /* Used last now: first in its set. */
+                    self.entries.swap(i, i + 1);
+                    k
+                }
+                None => return Found::Miss,
+            },
+        };
+        match k {
+            Some(k) => Found::Key(k),
+            None => Found::Seen(i),
         }
-        if let Some(v) = self.holds(i + 1, s, bytes) {
-            /* Used last now: first in its set. */
-            self.entries.swap(i, i + 1);
-            return self.key(v);
+    }
+
+    /// The key of the entry `i`, which [`get`](Self::get) found seen.
+    #[inline]
+    fn fill(&mut self, i: usize, key: Key) {
+        if let Some((ca, cb, _)) = self.entries.get(i) {
+            self.entries.set(i, (ca, cb, Some(key)));
         }
-        None
     }
 
     #[inline]
-    fn put(&mut self, s: &[u8], a: usize, b: usize, key: Key) {
+    fn put(&mut self, s: &[u8], a: usize, b: usize, key: Option<Key>) {
         let Some(bytes) = s.get(a..b) else { return };
         if bytes.is_empty() || bytes.len() > MAX_KEY {
             return;
@@ -1179,8 +1206,45 @@ impl KeyCache {
         let i = Self::set(bytes);
         /* The set's first entry moves second, its second is dropped. */
         self.entries.swap(i, i + 1);
-        self.entries.set(i, (ca, cb, key.value()));
+        self.entries.set(i, (ca, cb, key));
     }
+}
+
+/// Whether the `n` bytes of `s` at `x` and at `y` are the same: a key's
+/// length at most 16 compared as two words each, where `memcmp` was a
+/// call a key; longer, or too near the input's end to load whole words,
+/// compared as slices.
+#[inline]
+fn same_bytes(s: &[u8], x: usize, y: usize, n: usize) -> bool {
+    let word = |at: usize| -> Option<u64> {
+        let c: [u8; 8] = s.get(at..at + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(c))
+    };
+    if n <= 16 {
+        if let (Some(x0), Some(x1), Some(y0), Some(y1)) =
+            (word(x), word(x + 8), word(y), word(y + 8))
+        {
+            /* The bytes past `n` are masked away. */
+            let (m0, m1) = match n {
+                0..=7 => ((1u64 << (8 * n)) - 1, 0),
+                8 => (u64::MAX, 0),
+                9..=15 => (u64::MAX, (1u64 << (8 * (n - 8))) - 1),
+                _ => (u64::MAX, u64::MAX),
+            };
+            return (x0 ^ y0) & m0 == 0 && (x1 ^ y1) & m1 == 0;
+        }
+    }
+    s.get(x..x + n) == s.get(y..y + n)
+}
+
+/// What the key cache holds of a key.
+#[derive(Clone, Copy)]
+enum Found {
+    /// The key, made.
+    Key(Key),
+    /// That it was seen, at this entry, and not made here.
+    Seen(usize),
+    Miss,
 }
 
 #[derive(Clone, Copy)]
