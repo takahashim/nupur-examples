@@ -187,7 +187,8 @@ fn run_generate(ruby: &Ruby, args: &[Value], pretty: bool) -> Result<Value, Erro
      * `to_json` that generates again takes a fresh one - and put back
      * emptied, a buffer past `KEEP` bytes dropped rather than held. */
     let out = OUT.with(|cell| cell.take());
-    let mut g = generate::Generator::new(ruby, &opts, out);
+    let mut keys = generate::KeyCache::new(ruby);
+    let mut g = generate::Generator::new(ruby, &opts, out, &mut keys);
     g.value(a.required(0))?;
     let mut out = g.finish();
     /* The generator writes UTF-8: its strings checked or transcoded, a

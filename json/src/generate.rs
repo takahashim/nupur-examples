@@ -71,8 +71,10 @@ pub struct Generator<'a> {
     stack: nupur::stack::StackGuard,
     /// The tape recorded beside the text, for `Document.new`.
     rec: Option<crate::tape::Record>,
-    /// Keys written so far, as written: see [`KeyCache`].
-    keys: KeyCache,
+    /// Keys written so far, as written: see [`KeyCache`]. The caller's,
+    /// made where it lives: 2KB, which a generator built by value would
+    /// copy at each call.
+    keys: &'a mut KeyCache,
 }
 
 /// The keys one `generate` has written, each with where its text is in the
@@ -85,22 +87,28 @@ pub struct Generator<'a> {
 /// GC's scan sees and pins them, so none is freed or moved and its identity
 /// taken by another meanwhile. Two ways a set, the one used last first, as
 /// the parser's cache.
-struct KeyCache {
-    keys: [Option<Value>; KEY_SLOTS],
-    /// Where each key's text is in the output, its length, and whether it
-    /// is a Symbol (for `KeyKinds`).
-    spans: [(u32, u32, bool); KEY_SLOTS],
+pub struct KeyCache {
+    /// The key in each slot; `false` in an empty one, whose span is empty.
+    keys: [Value; KEY_SLOTS],
+    /// Where each key's text is in the output, its length (0 in an empty
+    /// slot: a key's text is at least its quotes), and whether it is a
+    /// Symbol.
+    spans: [(u32, u8, bool); KEY_SLOTS],
 }
 
-const KEY_SET_BITS: u32 = 7;
+/// Two ways in each of 64 sets: the keys a document repeats are few (94 in
+/// twitter.json, the 64 most used of citm_catalog's 321 are 99% of its
+/// pairs), and the cache is cleared at each call - 2KB, every byte zero.
+const KEY_SET_BITS: u32 = 6;
 const KEY_SLOTS: usize = 2 << KEY_SET_BITS;
 /// The longest key text kept.
 const KEY_MAX: usize = 64;
 
 impl KeyCache {
-    fn new() -> KeyCache {
+    #[inline(always)]
+    pub fn new(ruby: &Ruby) -> KeyCache {
         KeyCache {
-            keys: [None; KEY_SLOTS],
+            keys: [ruby.qfalse(); KEY_SLOTS],
             spans: [(0, 0, false); KEY_SLOTS],
         }
     }
@@ -110,20 +118,21 @@ impl KeyCache {
         usize::try_from(k.identity_hash() >> (64 - KEY_SET_BITS)).unwrap_or(0) * 2
     }
 
+    /// The slot `i` holds `k`.
+    #[inline(always)]
+    fn holds(&self, i: usize, k: Value) -> bool {
+        self.keys.get(i).is_some_and(|c| c.is(k))
+            && self.spans.get(i).is_some_and(|&(_, len, _)| len != 0)
+    }
+
     /// Where the text written for `k` is in the output, its length, and
     /// whether it is a Symbol.
     #[inline]
     fn get(&mut self, k: Value) -> Option<(usize, usize, bool)> {
         let i = Self::set(k);
-        let way = if self.keys.get(i).copied().flatten().is_some_and(|c| c.is(k)) {
+        let way = if self.holds(i, k) {
             i
-        } else if self
-            .keys
-            .get(i + 1)
-            .copied()
-            .flatten()
-            .is_some_and(|c| c.is(k))
-        {
+        } else if self.holds(i + 1, k) {
             self.keys.swap(i, i + 1);
             self.spans.swap(i, i + 1);
             i
@@ -131,7 +140,7 @@ impl KeyCache {
             return None;
         };
         let &(at, len, sym) = self.spans.get(way)?;
-        Some((usize::try_from(at).ok()?, usize::try_from(len).ok()?, sym))
+        Some((usize::try_from(at).ok()?, usize::from(len), sym))
     }
 
     /// Keep where the text just written for `k` is.
@@ -140,14 +149,14 @@ impl KeyCache {
         if len > KEY_MAX {
             return;
         }
-        let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(len)) else {
+        let (Ok(at), Ok(len)) = (u32::try_from(at), u8::try_from(len)) else {
             return;
         };
         let i = Self::set(k);
         self.keys.swap(i, i + 1);
         self.spans.swap(i, i + 1);
         if let (Some(key), Some(span)) = (self.keys.get_mut(i), self.spans.get_mut(i)) {
-            *key = Some(k);
+            *key = k;
             *span = (at, len, sym);
         }
     }
@@ -159,7 +168,12 @@ fn recorded(r: Result<(), crate::tape::ParseError>) -> Result<(), Error> {
 }
 
 impl<'a> Generator<'a> {
-    pub fn new(ruby: &'a Ruby, opts: &'a Options, out: Vec<u8>) -> Generator<'a> {
+    pub fn new(
+        ruby: &'a Ruby,
+        opts: &'a Options,
+        out: Vec<u8>,
+        keys: &'a mut KeyCache,
+    ) -> Generator<'a> {
         Generator {
             ruby,
             opts,
@@ -168,13 +182,13 @@ impl<'a> Generator<'a> {
             stack_low: nupur::stack::stack_probe(ruby),
             stack: nupur::stack::StackGuard::new(ruby),
             rec: None,
-            keys: KeyCache::new(),
+            keys,
         }
     }
 
     /// A generator that records a tape of what it writes as well.
-    pub fn recording(ruby: &'a Ruby, opts: &'a Options) -> Generator<'a> {
-        let mut g = Generator::new(ruby, opts, Vec::new());
+    pub fn recording(ruby: &'a Ruby, opts: &'a Options, keys: &'a mut KeyCache) -> Generator<'a> {
+        let mut g = Generator::new(ruby, opts, Vec::new(), keys);
         g.rec = Some(crate::tape::Record::new());
         g
     }
@@ -263,29 +277,45 @@ impl<'a> Generator<'a> {
         ))
     }
 
+    /// Write `v`, an element or a pair's value: a scalar here, in the
+    /// caller's loop, anything else by [`Self::nested`]. That one recurses,
+    /// so it is a call with a large frame, which a document's many scalars
+    /// would pay each.
+    #[inline(always)]
+    fn element(&mut self, v: Value) -> Result<(), Error> {
+        let k = v.kind();
+        match k {
+            Kind::Nil => self.word(crate::tape::Entry::Null, b"null"),
+            Kind::True => self.word(crate::tape::Entry::True, b"true"),
+            Kind::False => self.word(crate::tape::Entry::False, b"false"),
+            Kind::Fixnum(n) => self.fixnum(n),
+            Kind::Float(f) => self.float(f.to_f64()),
+            _ => self.nested(v, k),
+        }
+    }
+
+    /// `nil`, `true` or `false`: its entry noted and its text written.
+    #[inline(always)]
+    fn word(&mut self, e: crate::tape::Entry, text: &[u8]) -> Result<(), Error> {
+        self.note(e)?;
+        self.put(text)
+    }
+
     /// Write `v`.
     pub fn value(&mut self, v: Value) -> Result<(), Error> {
+        self.element(v)
+    }
+
+    /// `v`, of kind `k` (read once, by [`Self::element`]), when it is not
+    /// one of the scalars written there. A Hash, an Array or a String is
+    /// written natively only when its class is the builtin one exactly
+    /// (`RBASIC_CLASS`, as the json gem compares): a subclass's instance,
+    /// or one with a singleton class, may define its own `to_json`.
+    #[inline(never)]
+    fn nested(&mut self, v: Value, k: Kind) -> Result<(), Error> {
         let ruby = self.ruby;
-        /* One read of the value's type. A Hash, an Array or a String is
-         * written natively only when its class is the builtin one exactly
-         * (`RBASIC_CLASS`, as the json gem compares): a subclass's instance,
-         * or one with a singleton class, may define its own `to_json`. */
-        match v.kind() {
-            Kind::Nil => {
-                self.note(crate::tape::Entry::Null)?;
-                self.put(b"null")
-            }
-            Kind::True => {
-                self.note(crate::tape::Entry::True)?;
-                self.put(b"true")
-            }
-            Kind::False => {
-                self.note(crate::tape::Entry::False)?;
-                self.put(b"false")
-            }
-            Kind::Fixnum(n) => self.fixnum(n),
+        match k {
             Kind::Bignum(n) => self.bignum(n),
-            Kind::Float(f) => self.float(f.to_f64()),
             Kind::String(s) if v.has_class(ruby.class_string()) => self.string(s),
             Kind::Array(a) if v.has_class(ruby.class_array()) => self.array(a),
             Kind::Hash(h) if v.has_class(ruby.class_hash()) => self.object(h),
@@ -423,6 +453,7 @@ impl<'a> Generator<'a> {
         Ok(state)
     }
 
+    #[inline(always)]
     fn fixnum(&mut self, n: Integer) -> Result<(), Error> {
         let mut buf = itoa_buf();
         let n = n.to_i64()?;
@@ -588,7 +619,7 @@ impl<'a> Generator<'a> {
                 }
             }
             self.put_indent(depth)?;
-            self.value(v)?;
+            self.element(v)?;
             i += 1;
         }
         self.depth -= 1;
@@ -668,7 +699,7 @@ impl<'a> Generator<'a> {
             self.put(&opts.space)?;
         }
         st.pairs += 1;
-        self.value(v)
+        self.element(v)
     }
 
     /// The Hash `h`, its pairs written, closed.
@@ -926,16 +957,33 @@ pub fn itoa_buf() -> [u8; 24] {
     [0u8; 24]
 }
 
+/// The two-digit numbers 00 to 99, each two ASCII digits.
+const PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// `n` in decimal, at the end of `buf`: two digits per division, from the
+/// table of pairs, as the json gem's writer takes them.
 pub fn itoa(n: i64, buf: &mut [u8; 24]) -> &[u8] {
     let mut m = n.unsigned_abs();
     let mut at = buf.len();
-    loop {
+    /* At most 20 digits, so `at` stays above 2 throughout. */
+    while m >= 100 {
+        let r = usize::try_from(m % 100).unwrap_or(0) * 2;
+        m /= 100;
+        at -= 2;
+        buf[at..at + 2].copy_from_slice(&PAIRS[r..r + 2]);
+    }
+    let r = usize::try_from(m).unwrap_or(0) * 2;
+    if m >= 10 {
+        at -= 2;
+        buf[at..at + 2].copy_from_slice(&PAIRS[r..r + 2]);
+    } else {
         at -= 1;
-        buf[at] = b'0' + u8::try_from(m % 10).unwrap_or(0);
-        m /= 10;
-        if m == 0 {
-            break;
-        }
+        buf[at] = PAIRS[r + 1];
     }
     if n < 0 {
         at -= 1;
