@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      nupur_ref:
+        description: "The Nupur ref to build against"
+        default: main
+  # Nupur's main moves without this repository: a weekly run sees a change
+  # of the layer that breaks an example.
+  schedule:
+    - cron: "0 3 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  spec:
+    name: ${{ matrix.example }} (${{ matrix.os }}, Ruby ${{ matrix.ruby }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [argon2, json]
+        os: [ubuntu-latest, macos-latest]
+        ruby: ["3.4", "4.0"]
+    defaults:
+      run:
+        working-directory: examples/${{ matrix.example }}
+    steps:
+      # The examples take Nupur by path from ../nupur: the two checkouts sit
+      # side by side.
+      - uses: actions/checkout@v6
+        with:
+          path: examples
+
+      - uses: actions/checkout@v6
+        with:
+          repository: takahashim/nupur
+          ref: ${{ inputs.nupur_ref || 'main' }}
+          path: nupur
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+          working-directory: examples/${{ matrix.example }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # rb-sys runs bindgen against the local Ruby, which needs libclang.
+      - name: Install libclang (bindgen)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libclang-dev
+
+      - name: Specs
+        run: bundle exec rake spec
+
+      - name: Exported symbols
+        run: bundle exec rake symbols

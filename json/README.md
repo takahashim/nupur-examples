@@ -1,7 +1,7 @@
 # nupur-json
 
-JSON for Ruby, written on [Nupur](https://github.com/takahashim/makiri/tree/main/ext/makiri/rust/nupur),
-the Ruby binding layer under Makiri's extension. It is the second trial of
+JSON for Ruby, written on [Nupur](https://github.com/takahashim/nupur),
+the Ruby binding layer for extensions in Rust. It is the second trial of
 Nupur outside Makiri, after nupur-argon2. What it found missing in the layer
 is listed in `gaps.md`.
 
@@ -175,14 +175,15 @@ containers from being copied either way.
 
 ## Building
 
-Nupur is taken by path from a Makiri checkout beside this repository.
+Nupur is taken by path from a Nupur checkout beside this repository
+(`../../nupur`, see the top-level README).
 
 ```bash
 bundle install
 bundle exec rake compile
 bundle exec rake spec       # against json 3.1.0
 bundle exec rake symbols    # only Init_nupur_json and ruby_abi_version exported
-NUPUR_LINTS_EXTENSION=nupur_json cargo dylint --path ../makiri/ext/makiri/rust/lints/nupur_lints --no-deps
+NUPUR_LINTS_EXTENSION=nupur_json cargo dylint --path ../../nupur/lints/nupur_lints --no-deps
 ```
 
 ## Performance

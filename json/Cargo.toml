@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 # The binding layer, from a Nupur checkout beside this repository. A git
 # dependency with a `rev` replaces this once the trial settles.
-nupur = { path = "../nupur/nupur" }
+nupur = { path = "../../nupur/nupur" }
 
 [workspace]
 

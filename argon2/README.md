@@ -1,7 +1,7 @@
 # nupur-argon2
 
-Argon2id for Ruby, written on [Nupur](https://github.com/takahashim/makiri/tree/main/ext/makiri/rust/nupur),
-the Ruby binding layer under Makiri's extension. This is a trial of Nupur
+Argon2id for Ruby, written on [Nupur](https://github.com/takahashim/nupur),
+the Ruby binding layer for extensions in Rust. This is a trial of Nupur
 outside Makiri, not a password-hashing gem to depend on: what it finds
 missing in the layer is listed in `gaps.md`.
 
@@ -68,8 +68,8 @@ rough):
 
 ## Building
 
-Nupur is taken by path from a Makiri checkout beside this repository
-(`../makiri`). Then:
+Nupur is taken by path from a Nupur checkout beside this repository
+(`../../nupur`, see the top-level README). Then:
 
 ```bash
 bundle install        # rake, rspec, rb_sys
