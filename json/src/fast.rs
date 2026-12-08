@@ -193,6 +193,24 @@ impl<'a, const V: usize> Parser<'a, V> {
                 let v = self.make_string(t)?;
                 return e.value(v);
             }
+            /* A container by its own reader, straight from here: through
+             * the rest's ([`fast_other`](Self::fast_other)) an Array paid
+             * for two frames. */
+            /* An empty one, written with nothing between its brackets, is
+             * made here: its reader's frame is for the loop it has none of. */
+            Some(b'[') if self.s.get(self.pos + 1) == Some(&b']') => {
+                self.pos += 2;
+                e.push(Op::Array(0))?;
+                return self.fast_finish(e);
+            }
+            Some(b'{') if self.s.get(self.pos + 1) == Some(&b'}') => {
+                self.pos += 2;
+                let unique = !self.opts.allow_duplicate_key;
+                e.push(Op::Hash { pairs: 0, unique })?;
+                return self.fast_finish(e);
+            }
+            Some(b'[') => return self.fast_array(depth + 1, e),
+            Some(b'{') => return self.fast_object(depth + 1, e),
             _ => return self.fast_other(depth, e),
         };
         self.pos += len;
@@ -201,16 +219,11 @@ impl<'a, const V: usize> Parser<'a, V> {
 
     #[inline(never)]
     fn fast_other(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
-        match self.peek() {
-            Some(b'{') => self.fast_object(depth + 1, e),
-            Some(b'[') => self.fast_array(depth + 1, e),
-            _ => {
-                let v = self.value(depth)?;
-                e.value(v)
-            }
-        }
+        let v = self.value(depth)?;
+        e.value(v)
     }
 
+    #[inline(never)]
     fn fast_array(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         self.pos += 1; // '['
         self.skip_ws()?;
@@ -269,6 +282,7 @@ impl<'a, const V: usize> Parser<'a, V> {
         self.fast_finish(e)
     }
 
+    #[inline(never)]
     fn fast_object(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         let unique = !self.opts.allow_duplicate_key;
         self.pos += 1; // '{'
