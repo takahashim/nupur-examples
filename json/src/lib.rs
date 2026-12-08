@@ -221,18 +221,17 @@ fn pretty_generate(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
 /// `parse(source, opts = nil)`.
 ///
 /// Kept small, and with it the trampoline's frame this is inlined into: a
-/// large source clears the stack below first ([`clear_stack_below`]), and
-/// only then does the parse build its frames there ([`parse_source`]).
-/// What this leaves is the layer's slot for the result in the trampoline's
-/// frame, which keeps the last result until the next one is written over
-/// it.
+/// large source clears the stack below first (`nupur::stack::clear_below`),
+/// so that no word of the last document is there while this parse's GCs
+/// run, and only then does the parse build its frames there
+/// ([`parse_source`]).
 fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     if args
         .first()
         .and_then(|&v| nupur::rb::RString::from_value(v))
         .is_some_and(|s| s.len() >= CLEAR_FROM)
     {
-        clear_stack_below();
+        nupur::stack::clear_below(ruby, CLEAR_BYTES);
     }
     parse_source(ruby, args)
 }
@@ -272,26 +271,13 @@ fn parse_source(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     doc
 }
 
-/// The source length from which a parse first clears the stack below it.
+/// The source length from which a parse first clears the stack below it:
+/// a smaller one leaves little to keep, and allocates too little to start
+/// a GC often.
 const CLEAR_FROM: usize = 16 * 1024;
 
 /// How much: the frames a parse builds (about 45KB), with room.
 const CLEAR_BYTES: usize = 64 * 1024;
-
-/// Zero the stack below the caller, before a parse builds its frames there.
-///
-/// Ruby's GC scans the machine stack conservatively, every word between
-/// its base and where it stands. The last parse left its result in that
-/// memory - in a C function's spill as it made the last Hash, in a frame's
-/// spare slot - and this parse's frames reach it without writing every
-/// word: until they do, a GC marks the whole last document, as if it were
-/// live. Cleared first, nothing of it is there. A small source is not
-/// worth the clearing (about a microsecond); it leaves little to keep.
-#[inline(never)]
-fn clear_stack_below() {
-    let mut a = [0u8; CLEAR_BYTES];
-    core::hint::black_box(&mut a);
-}
 
 /* ---- Init ---- */
 
