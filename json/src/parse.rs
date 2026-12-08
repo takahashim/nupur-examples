@@ -1,0 +1,979 @@
+//! `NupurJSON.parse`: JSON text as Ruby values - Hash, Array, String,
+//! Integer (a Bignum past an `i64`), Float, `true`, `false`, `nil` - as the
+//! json gem (3.1.0) parses it, under the options it takes that run none of
+//! the caller's Ruby. Nothing here calls a method: the values are built
+//! through Nupur, a Hash's keys interned and frozen as the json gem's are.
+//!
+//! One departure, deliberate: the json gem passes bytes that are not UTF-8
+//! inside a string through as they are, and answers a String that is not
+//! valid in its own encoding. Here the whole text is checked as UTF-8 first,
+//! and text that is not is a `ParserError`.
+
+use nupur::rb::{prelude::*, Error, Ruby, Value};
+
+use crate::errors::{nesting_error, no_memory, parser_error};
+
+/// The parser's options, as the json gem's `Parser` reads them.
+pub struct Options {
+    /// 0 is no limit, as in the json gem - but see [`HARD_DEPTH`].
+    pub max_nesting: u64,
+    pub allow_nan: bool,
+    pub allow_trailing_comma: bool,
+    pub allow_comments: bool,
+    pub allow_control_characters: bool,
+    pub allow_invalid_escape: bool,
+    pub allow_duplicate_key: bool,
+    pub symbolize_names: bool,
+    pub freeze: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            max_nesting: 100,
+            allow_nan: false,
+            allow_trailing_comma: false,
+            allow_comments: false,
+            allow_control_characters: false,
+            allow_invalid_escape: false,
+            allow_duplicate_key: false,
+            symbolize_names: false,
+            freeze: false,
+        }
+    }
+}
+
+/// The deepest nesting parsed whatever `max_nesting` says (0 is "no limit"
+/// in the json gem); the native stack is asked at every level too.
+const HARD_DEPTH: u64 = 100_000;
+
+pub struct Parser<'a> {
+    ruby: &'a Ruby,
+    opts: &'a Options,
+    s: &'a [u8],
+    pos: usize,
+    stack_low: fn() -> bool,
+    /// A string's bytes, decoded; reused from one string to the next.
+    scratch: Vec<u8>,
+    /// The keys made so far, by their bytes in the input.
+    keys: KeyCache,
+    /// Values gathered for the containers being read, innermost last: on
+    /// the stack of the `parse` call, inside the parser, where the GC's
+    /// stack scan sees them. Each container's run starts where the stack
+    /// stood when it began.
+    stack: [Value; VSTACK],
+    top: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(ruby: &'a Ruby, opts: &'a Options, s: &'a [u8]) -> Parser<'a> {
+        Parser {
+            ruby,
+            opts,
+            s,
+            pos: 0,
+            stack_low: nupur::stack::stack_probe(ruby),
+            scratch: Vec::new(),
+            keys: KeyCache::new(ruby),
+            stack: [ruby.qnil(); VSTACK],
+            top: 0,
+        }
+    }
+
+    /// The one value the whole text holds.
+    pub fn document(&mut self) -> Result<Value, Error> {
+        self.skip_ws()?;
+        if self.pos >= self.s.len() {
+            return Err(self.error_here("unexpected end of input"));
+        }
+        let v = self.value(0)?;
+        self.skip_ws()?;
+        if self.pos < self.s.len() {
+            return Err(self.error_with_rest("unexpected token at end of stream"));
+        }
+        Ok(v)
+    }
+
+    /* ---- positions and errors ---- */
+
+    fn line_col(&self) -> (usize, usize) {
+        let before = &self.s[..self.pos.min(self.s.len())];
+        let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+        let col = match before.iter().rposition(|&b| b == b'\n') {
+            Some(nl) => self.pos - nl,
+            None => self.pos + 1,
+        };
+        (line, col)
+    }
+
+    fn error_here(&self, what: &str) -> Error {
+        let (l, c) = self.line_col();
+        parser_error(format_args!("{what} at line {l} column {c}"))
+    }
+
+    /// `what: '<the text from here, up to 32 bytes>'`, as the json gem
+    /// quotes the place it stopped.
+    fn error_with_rest(&self, what: &str) -> Error {
+        let (l, c) = self.line_col();
+        let rest = self.s.get(self.pos..).unwrap_or_default();
+        let mut end = rest.len().min(32);
+        while end > 0 && core::str::from_utf8(&rest[..end]).is_err() {
+            end -= 1;
+        }
+        let shown = core::str::from_utf8(&rest[..end]).unwrap_or("");
+        parser_error(format_args!("{what} '{shown}' at line {l} column {c}"))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.pos).copied()
+    }
+
+    /* ---- whitespace and comments ---- */
+
+    /// Skip whitespace (and comments, under `allow_comments`). Most calls
+    /// find none, so that case returns here, inlined; a run is
+    /// `skip_ws_run`'s.
+    #[inline(always)]
+    fn skip_ws(&mut self) -> Result<(), Error> {
+        match self.s.get(self.pos) {
+            /* One space alone - the one after a colon, mostly. */
+            Some(b' ')
+                if !matches!(
+                    self.s.get(self.pos + 1),
+                    Some(b' ' | b'\t' | b'\n' | b'\r' | b'/')
+                ) =>
+            {
+                self.pos += 1;
+                Ok(())
+            }
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') => self.skip_ws_run(),
+            _ => Ok(()),
+        }
+    }
+
+    #[inline(never)]
+    fn skip_ws_run(&mut self) -> Result<(), Error> {
+        let s = self.s;
+        let mut i = self.pos;
+        loop {
+            /* A run of spaces - indentation - eight bytes at a time: the
+             * first byte that is not a space is found in one step, from the
+             * word's trailing zero bytes once spaces are xored away. */
+            while let Some(chunk) = s.get(i..i + 8) {
+                let mut word = [0u8; 8];
+                word.copy_from_slice(chunk);
+                let x = u64::from_le_bytes(word) ^ 0x2020_2020_2020_2020;
+                if x == 0 {
+                    i += 8;
+                    continue;
+                }
+                i += usize::try_from(x.trailing_zeros() / 8).unwrap_or(0);
+                break;
+            }
+            match s.get(i) {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => i += 1,
+                Some(b'/') if self.opts.allow_comments => {
+                    self.pos = i;
+                    self.comment()?;
+                    i = self.pos;
+                }
+                _ => {
+                    self.pos = i;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn comment(&mut self) -> Result<(), Error> {
+        match self.s.get(self.pos + 1) {
+            Some(b'/') => {
+                self.pos += 2;
+                while let Some(b) = self.peek() {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Some(b'*') => {
+                let start = self.pos;
+                self.pos += 2;
+                loop {
+                    match self.peek() {
+                        None => {
+                            self.pos = start;
+                            return Err(
+                                self.error_here("unterminated comment, expected closing '*/'")
+                            );
+                        }
+                        Some(b'*') if self.s.get(self.pos + 1) == Some(&b'/') => {
+                            self.pos += 2;
+                            return Ok(());
+                        }
+                        Some(_) => self.pos += 1,
+                    }
+                }
+            }
+            _ => Err(self.error_with_rest("unexpected token")),
+        }
+    }
+
+    /* ---- values ---- */
+
+    /// The value at the cursor, inside `depth` containers.
+    fn value(&mut self, depth: u64) -> Result<Value, Error> {
+        let ruby = self.ruby;
+        match self.peek() {
+            Some(b'{') => self.object(depth + 1),
+            Some(b'[') => self.array(depth + 1),
+            Some(b'"') => {
+                let t = self.string()?;
+                self.make_string(t)
+            }
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            Some(b't') => self.literal(b"true", ruby.qtrue()),
+            Some(b'f') => self.literal(b"false", ruby.qfalse()),
+            Some(b'n') => self.literal(b"null", ruby.qnil()),
+            Some(b'N') if self.opts.allow_nan => {
+                let nan = nupur::build::float(ruby, f64::NAN)?.as_value();
+                self.literal(b"NaN", nan)
+            }
+            Some(b'I') if self.opts.allow_nan => {
+                let inf = nupur::build::float(ruby, f64::INFINITY)?.as_value();
+                self.literal(b"Infinity", inf)
+            }
+            None => Err(self.error_here("unexpected end of input")),
+            Some(b'N' | b'I') => Err(self.error_token()),
+            Some(_) => Err(self.error_with_rest("unexpected character:")),
+        }
+    }
+
+    /// `unexpected token '<the word here>'`, for a bare word the grammar
+    /// does not know.
+    fn error_token(&self) -> Error {
+        let rest = self.s.get(self.pos..).unwrap_or_default();
+        let n = rest
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        let (l, c) = self.line_col();
+        let word = core::str::from_utf8(&rest[..n]).unwrap_or("");
+        parser_error(format_args!(
+            "unexpected token '{word}' at line {l} column {c}"
+        ))
+    }
+
+    fn literal(&mut self, word: &[u8], v: Value) -> Result<Value, Error> {
+        if self.s.get(self.pos..self.pos + word.len()) == Some(word) {
+            self.pos += word.len();
+            Ok(v)
+        } else {
+            Err(self.error_token())
+        }
+    }
+
+    /// A container at `depth` (1 for the outermost) about to hold a value:
+    /// past `max_nesting` it is refused - the json gem counts a container
+    /// only once it holds something, so `[[]]` passes `max_nesting: 1`.
+    fn check_depth(&self, depth: u64) -> Result<(), Error> {
+        let max = self.opts.max_nesting;
+        if max != 0 && depth > max {
+            return Err(nesting_error(format_args!(
+                "nesting of {depth} is too deep"
+            )));
+        }
+        /* The native stack is asked every eighth level: Ruby's check keeps
+         * a margin (16 KiB) that eight of these frames stay well inside,
+         * and asking reads thread-local state, which every container
+         * would otherwise pay for. */
+        if depth > HARD_DEPTH || (depth.is_multiple_of(8) && (self.stack_low)()) {
+            return Err(nesting_error(format_args!(
+                "nesting of {depth} is too deep for the native stack"
+            )));
+        }
+        Ok(())
+    }
+
+    fn array(&mut self, depth: u64) -> Result<Value, Error> {
+        let ruby = self.ruby;
+        self.pos += 1; // '['
+        self.skip_ws()?;
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            let a = nupur::build::ary(ruby, 0)?;
+            return self.finish(a.as_value());
+        }
+        self.check_depth(depth)?;
+        /* Elements go on the parser's value stack, where the GC sees them,
+         * and into the Array BATCH at a time: one protected call per batch
+         * rather than one per push. */
+        let base = self.top;
+        let mut a: Option<nupur::rb::RArray> = None;
+        loop {
+            self.skip_ws()?;
+            let v = self.value(depth)?;
+            if self.top - base == BATCH || self.top == VSTACK {
+                a = Some(flush_array(
+                    ruby,
+                    a,
+                    self.stack.get(base..self.top).unwrap_or_default(),
+                )?);
+                self.top = base;
+            }
+            self.push(v, &mut a)?;
+            self.skip_ws()?;
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    if self.opts.allow_trailing_comma {
+                        self.skip_ws()?;
+                        if self.peek() == Some(b']') {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(self.error_here("unexpected end of input")),
+                Some(_) => {
+                    return Err(self.error_with_rest("expected ',' or ']' after array value"))
+                }
+            }
+        }
+        let pending = self.stack.get(base..self.top).unwrap_or_default();
+        let a = if !pending.is_empty() || a.is_none() {
+            flush_array(ruby, a, pending)?
+        } else {
+            a.ok_or_else(|| nupur::rb::error::internal_error("an Array not made"))?
+        };
+        self.top = base;
+        self.finish(a.as_value())
+    }
+
+    /// `v` onto the value stack - or, with no room left on it (a deep
+    /// nesting, every level holding a batch), straight into the Array.
+    #[inline]
+    fn push(&mut self, v: Value, a: &mut Option<nupur::rb::RArray>) -> Result<(), Error> {
+        if let Some(slot) = self.stack.get_mut(self.top) {
+            *slot = v;
+            self.top += 1;
+            return Ok(());
+        }
+        match a {
+            Some(a) => nupur::build::push(*a, v),
+            None => {
+                *a = Some(nupur::build::ary_from(self.ruby, &[v])?);
+                Ok(())
+            }
+        }
+    }
+
+    fn object(&mut self, depth: u64) -> Result<Value, Error> {
+        let object_start = self.pos;
+        let base = self.top;
+        match self.object_body(depth, true) {
+            Err(Dup) => {
+                self.top = base;
+                /* A duplicate key was in one of the batches. Read the object
+                 * again pair by pair, which finds the first one and words
+                 * the error with it; the text is the same, so it will. */
+                self.pos = object_start;
+                match self.object_body(depth, false) {
+                    Ok(v) => Ok(v),
+                    Err(Dup) => Err(nupur::rb::error::internal_error(
+                        "a duplicate key found once and not again",
+                    )),
+                    Err(Failed(e)) => Err(e),
+                }
+            }
+            Ok(v) => Ok(v),
+            Err(Failed(e)) => Err(e),
+        }
+    }
+
+    /// The object at the cursor, into a new Hash: BATCH pairs at a time
+    /// (`batched`), or one at a time, which names a duplicate key.
+    fn object_body(&mut self, depth: u64, batched: bool) -> Result<Value, ObjectError> {
+        let ruby = self.ruby;
+        let object_start = self.pos;
+        self.pos += 1; // '{'
+        let mut h = nupur::build::HashFill::new(ruby)?;
+        self.skip_ws()?;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(self.finish(h.finish(ruby)?.as_value())?);
+        }
+        self.check_depth(depth)?;
+        let base = self.top;
+        let mut expected = 0; // keys `h` holds once every pair so far is in
+        loop {
+            self.skip_ws()?;
+            match self.peek() {
+                Some(b'"') => {}
+                None => return Err(self.error_here("unexpected end of input").into()),
+                Some(_) => return Err(self.error_with_rest("expected object key, got").into()),
+            }
+            let t = self.string()?;
+            let key = self.make_key(t)?;
+            self.skip_ws()?;
+            if self.peek() != Some(b':') {
+                return Err(self.error_here("expected ':' after object key").into());
+            }
+            self.pos += 1;
+            self.skip_ws()?;
+            let v = self.value(depth)?;
+            expected += 1;
+            if batched && self.top + 2 <= VSTACK {
+                if self.top - base == 2 * BATCH {
+                    self.flush_object(&mut h, base, expected - 1)?;
+                }
+                self.stack[self.top] = key.value();
+                self.stack[self.top + 1] = v;
+                self.top += 2;
+            } else {
+                /* Pair by pair: to name a duplicate, or with no room left on
+                 * the value stack. Anything batched goes in first. */
+                if self.top > base {
+                    self.flush_object(&mut h, base, expected - 1)?;
+                }
+                h.aset(key.value(), v)?;
+                if !self.opts.allow_duplicate_key && h.len() != expected {
+                    if !batched {
+                        self.pos = object_start;
+                        let name = key_name(key)?;
+                        return Err(self.error_here(&format!("duplicate key {name:?}")).into());
+                    }
+                    return Err(Dup);
+                }
+            }
+            self.skip_ws()?;
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    if self.opts.allow_trailing_comma {
+                        self.skip_ws()?;
+                        if self.peek() == Some(b'}') {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                None => return Err(self.error_here("unexpected end of input").into()),
+                Some(_) => {
+                    return Err(self
+                        .error_with_rest("expected ',' or '}' after object value")
+                        .into())
+                }
+            }
+        }
+        if self.top > base {
+            self.flush_object(&mut h, base, expected)?;
+        }
+        Ok(self.finish(h.finish(ruby)?.as_value())?)
+    }
+
+    /// The pairs on the value stack from `base` into `h`, which then holds
+    /// `expected` keys unless one was a duplicate - refused, unless
+    /// `allow_duplicate_key`. The stack is popped back to `base`.
+    fn flush_object(
+        &mut self,
+        h: &mut nupur::build::HashFill,
+        base: usize,
+        expected: usize,
+    ) -> Result<(), ObjectError> {
+        let pairs = self.stack.get(base..self.top).unwrap_or_default();
+        h.insert_pairs(pairs)?;
+        self.top = base;
+        if !self.opts.allow_duplicate_key && h.len() != expected {
+            return Err(Dup);
+        }
+        Ok(())
+    }
+
+    /// A container, frozen when `freeze` asks.
+    fn finish(&self, v: Value) -> Result<Value, Error> {
+        if self.opts.freeze {
+            nupur::rb::freeze(v)?;
+        }
+        Ok(v)
+    }
+
+    /* ---- strings ---- */
+
+    /// The string at the cursor, decoded: in place in the input when it
+    /// holds no escape (the common case, with no copy), else into
+    /// `scratch`.
+    fn string(&mut self) -> Result<Text, Error> {
+        let start = self.pos;
+        self.pos += 1; // '"'
+        let body = self.pos;
+        let controls = !self.opts.allow_control_characters;
+        self.pos = plain_run(self.s, self.pos, controls);
+        if self.peek() == Some(b'"') {
+            self.pos += 1;
+            return Ok(Text::Input(body, self.pos - 1));
+        }
+        self.scratch.clear();
+        let mut run_start = body;
+        loop {
+            let run = &self.s[run_start..self.pos];
+            self.scratch
+                .try_reserve(run.len())
+                .map_err(|_| no_memory())?;
+            self.scratch.extend_from_slice(run);
+            match self.peek() {
+                None => {
+                    self.pos = start;
+                    return Err(self.error_here("unexpected end of input, expected closing \""));
+                }
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(Text::Scratch);
+                }
+                Some(b'\\') => self.escape()?,
+                Some(_) => {
+                    return Err(self.error_with_rest("invalid ASCII control character in string:"))
+                }
+            }
+            run_start = self.pos;
+            self.pos = plain_run(self.s, self.pos, controls);
+        }
+    }
+
+    /// The bytes a decoded string spells.
+    #[inline]
+    fn text(&self, t: Text) -> &[u8] {
+        match t {
+            Text::Input(a, b) => self.s.get(a..b).unwrap_or_default(),
+            Text::Scratch => &self.scratch,
+        }
+    }
+
+    fn push_char(&mut self, c: char) -> Result<(), Error> {
+        let mut buf = [0u8; 4];
+        let enc = c.encode_utf8(&mut buf).as_bytes();
+        self.scratch
+            .try_reserve(enc.len())
+            .map_err(|_| no_memory())?;
+        self.scratch.extend_from_slice(enc);
+        Ok(())
+    }
+
+    fn escape(&mut self) -> Result<(), Error> {
+        let at = self.pos;
+        let Some(&e) = self.s.get(self.pos + 1) else {
+            return Err(self.error_here("unexpected end of input, expected closing \""));
+        };
+        self.pos += 2;
+        let c = match e {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => return self.unicode_escape(at),
+            _ if self.opts.allow_invalid_escape => {
+                /* The escaped character itself, as the json gem keeps it:
+                 * a whole UTF-8 character when it starts one. */
+                self.pos -= 1;
+                let rest = core::str::from_utf8(&self.s[self.pos..]).ok();
+                let ch = rest.and_then(|r| r.chars().next()).unwrap_or('\u{fffd}');
+                self.pos += ch.len_utf8();
+                return self.push_char(ch);
+            }
+            _ => {
+                self.pos = at;
+                return Err(self.error_with_rest("invalid escape character in string:"));
+            }
+        };
+        self.push_char(c)
+    }
+
+    fn hex4(&self, at: usize) -> Option<u32> {
+        let h = self.s.get(at..at + 4)?;
+        let mut n = 0u32;
+        for &b in h {
+            n = n * 16 + char::from(b).to_digit(16)?;
+        }
+        Some(n)
+    }
+
+    /// `\uXXXX` at `at`, the cursor past `\u`; a surrogate must come in a
+    /// pair, as the json gem requires.
+    fn unicode_escape(&mut self, at: usize) -> Result<(), Error> {
+        let Some(u) = self.hex4(self.pos) else {
+            self.pos = at;
+            return Err(self.error_with_rest("incomplete unicode character escape sequence at"));
+        };
+        self.pos += 4;
+        let c = match u {
+            0xd800..=0xdbff => {
+                let lo = if self.s.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                    self.hex4(self.pos + 2)
+                } else {
+                    None
+                };
+                match lo {
+                    Some(lo @ 0xdc00..=0xdfff) => {
+                        self.pos += 6;
+                        0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                    }
+                    _ => {
+                        self.pos = at;
+                        return Err(self.error_with_rest("incomplete surrogate pair at"));
+                    }
+                }
+            }
+            0xdc00..=0xdfff => {
+                self.pos = at;
+                return Err(self.error_with_rest("unpaired trailing surrogate at"));
+            }
+            _ => u,
+        };
+        self.push_char(char::from_u32(c).unwrap_or('\u{fffd}'))
+    }
+
+    /// The decoded string as a Ruby String: frozen and deduplicated under
+    /// `freeze`.
+    fn make_string(&mut self, t: Text) -> Result<Value, Error> {
+        let ruby = self.ruby;
+        let bytes = self.text(t);
+        let s = if self.opts.freeze {
+            nupur::string::interned_utf8_trusting(ruby, bytes)?
+        } else {
+            /* The source is UTF-8, and an escape decodes to UTF-8. */
+            nupur::string::utf8_str_trusting(ruby, bytes)?
+        };
+        Ok(s.as_value())
+    }
+
+    /// The decoded string as a key: a Symbol under `symbolize_names`, else a
+    /// frozen, deduplicated String (Ruby freezes a String key anyway). A key
+    /// with no escape is looked up in `keys` first, as the json gem keeps a
+    /// cache of its own: a document repeats its keys, and a hit costs no
+    /// call into Ruby at all.
+    fn make_key(&mut self, t: Text) -> Result<Key, Error> {
+        if let Text::Input(a, b) = t {
+            if let Some(v) = self.keys.get(self.s, a, b) {
+                return Ok(v);
+            }
+        }
+        let key = if self.opts.symbolize_names {
+            let name = core::str::from_utf8(self.text(t))
+                .map_err(|_| nupur::rb::error::internal_error("a key that is not UTF-8"))?;
+            Key::Sym(nupur::build::symbol(self.ruby, name)?)
+        } else {
+            Key::Str(nupur::string::interned_utf8_trusting(
+                self.ruby,
+                self.text(t),
+            )?)
+        };
+        if let Text::Input(a, b) = t {
+            self.keys.put(self.s, a, b, key);
+        }
+        Ok(key)
+    }
+
+    /* ---- numbers ---- */
+
+    /// The number at the cursor, as the json gem reads one: the digits
+    /// accumulated into a mantissa as they are scanned and the exponent
+    /// worked out from the point and the `e`, with no text made again. A
+    /// float of at most 18 digits is Eisel-Lemire's (json's own port of it);
+    /// a longer one, std's correctly rounded parse, as json defers to
+    /// Ruby's `strtod`. An integer of at most 18 digits is made from the
+    /// mantissa; a longer one from its digits, which may make a Bignum.
+    fn number(&mut self) -> Result<Value, Error> {
+        let ruby = self.ruby;
+        let s = self.s;
+        let start = self.pos;
+        let mut i = self.pos;
+        let negative = s.get(i) == Some(&b'-');
+        if negative {
+            i += 1;
+            if self.opts.allow_nan && s.get(i..i + 8) == Some(b"Infinity") {
+                self.pos = i + 8;
+                return Ok(nupur::build::float(ruby, f64::NEG_INFINITY)?.as_value());
+            }
+        }
+        let mut mantissa: u64 = 0;
+        let digits = |i: &mut usize, acc: &mut u64| {
+            let from = *i;
+            while let Some(&d) = s.get(*i) {
+                if !d.is_ascii_digit() {
+                    break;
+                }
+                *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+                *i += 1;
+            }
+            *i - from
+        };
+        let int_start = i;
+        let mut mantissa_digits = digits(&mut i, &mut mantissa);
+        let bad = mantissa_digits == 0 || (mantissa_digits > 1 && s.get(int_start) == Some(&b'0'));
+        if bad {
+            self.pos = start;
+            return Err(self.error_with_rest("invalid number:"));
+        }
+        let mut integer = true;
+        let mut point = None;
+        if s.get(i) == Some(&b'.') {
+            integer = false;
+            point = Some(mantissa_digits);
+            i += 1;
+            let frac = digits(&mut i, &mut mantissa);
+            if frac == 0 {
+                self.pos = start;
+                return Err(self.error_with_rest("invalid number:"));
+            }
+            mantissa_digits += frac;
+        }
+        let mut exponent: i64 = 0;
+        if matches!(s.get(i), Some(b'e' | b'E')) {
+            integer = false;
+            i += 1;
+            let negative_exponent = s.get(i) == Some(&b'-');
+            if matches!(s.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            let mut abs: u64 = 0;
+            let n = digits(&mut i, &mut abs);
+            if n == 0 {
+                self.pos = start;
+                return Err(self.error_with_rest("invalid number:"));
+            }
+            /* json's saturation: a huge exponent is past either end. */
+            exponent = if n >= 20 || abs > i64::MAX as u64 {
+                if negative_exponent {
+                    i64::from(i32::MIN)
+                } else {
+                    i64::from(i32::MAX)
+                }
+            } else {
+                let e = i64::try_from(abs).unwrap_or(i64::MAX);
+                if negative_exponent {
+                    -e
+                } else {
+                    e
+                }
+            };
+        }
+        self.pos = i;
+        let text = &s[start..i];
+
+        if integer {
+            if mantissa_digits <= 18 {
+                let n = i64::try_from(mantissa).unwrap_or(i64::MAX);
+                return Ok(nupur::build::int(ruby, if negative { -n } else { n })?.as_value());
+            }
+            return Ok(nupur::build::int_from_decimal(ruby, text)?.as_value());
+        }
+
+        if let Some(p) = point {
+            exponent -= i64::try_from(mantissa_digits - p).unwrap_or(0);
+        }
+        let digits_i = i64::try_from(mantissa_digits).unwrap_or(i64::MAX);
+        let d = if exponent >= i64::from(i32::MAX) {
+            if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        } else if exponent <= i64::from(i32::MIN) {
+            if negative {
+                -0.0
+            } else {
+                0.0
+            }
+        } else if mantissa_digits > 18 || digits_i + exponent < -307 {
+            if digits_i + exponent < -324 {
+                if negative {
+                    -0.0
+                } else {
+                    0.0
+                }
+            } else {
+                /* Correctly rounded, as Ruby's own strtod is. */
+                core::str::from_utf8(text)
+                    .ok()
+                    .and_then(|t| t.parse::<f64>().ok())
+                    .ok_or_else(|| {
+                        nupur::rb::error::internal_error("a checked number did not parse")
+                    })?
+            }
+        } else {
+            crate::eisel_lemire::s2d(exponent, mantissa, negative)
+        };
+        Ok(nupur::build::float(ruby, d)?.as_value())
+    }
+}
+
+/// How many elements, or pairs, go into an Array or a Hash in one call.
+const BATCH: usize = 32;
+
+/// The value stack's size: BATCH-sized runs for 32 levels of nesting
+/// before a level falls back to one call per element.
+const VSTACK: usize = 2048;
+
+/// Why an object was not read: an error, or a duplicate key found in a
+/// batch, whose name a second, pair-by-pair read finds.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Nupur's Error holds its message inline, so it is never boxed"
+)]
+enum ObjectError {
+    Dup,
+    Failed(Error),
+}
+use ObjectError::{Dup, Failed};
+
+impl From<Error> for ObjectError {
+    fn from(e: Error) -> ObjectError {
+        Failed(e)
+    }
+}
+
+/// `vals` appended to `a`, or made the Array when there is none yet.
+fn flush_array(
+    ruby: &Ruby,
+    a: Option<nupur::rb::RArray>,
+    vals: &[Value],
+) -> Result<nupur::rb::RArray, Error> {
+    match a {
+        None => nupur::build::ary_from(ruby, vals),
+        Some(a) => {
+            nupur::build::ary_cat(a, vals)?;
+            Ok(a)
+        }
+    }
+}
+
+/// What ends a run of plain bytes in a string's body: a `"`, a `\\`, and -
+/// unless `allow_control_characters` - a control character.
+const STRING_END: crate::bytes::ByteSet = crate::bytes::ByteSet::new(0x20, b"\"\\", false);
+const STRING_END_CONTROLS_ALLOWED: crate::bytes::ByteSet =
+    crate::bytes::ByteSet::new(0, b"\"\\", false);
+
+/// The first index from `i` that ends a run of plain bytes in a string's
+/// body, or `s.len()`: sixteen bytes at a time (Nupur's `bytes::find`).
+#[inline]
+fn plain_run(s: &[u8], i: usize, controls: bool) -> usize {
+    let set = if controls {
+        &STRING_END
+    } else {
+        &STRING_END_CONTROLS_ALLOWED
+    };
+    crate::bytes::find(s, i, set)
+}
+
+/// Where a decoded string's bytes are.
+#[derive(Clone, Copy)]
+enum Text {
+    /// In the input, between these offsets: it held no escape.
+    Input(usize, usize),
+    /// In the parser's `scratch`.
+    Scratch,
+}
+
+/// The keys of one parse, by their bytes in the input: a direct-mapped
+/// table of `SLOTS` entries, each the offsets of a key's bytes and the
+/// String or Symbol made for it. It lives in the parser, on the stack of
+/// the `parse` call, where the GC sees the values; a key past
+/// `MAX_KEY` bytes is not kept.
+struct KeyCache {
+    spans: [(u32, u32); SLOTS],
+    keys: [Value; SLOTS],
+}
+
+const SLOTS: usize = 256;
+const MAX_KEY: usize = 48;
+
+impl KeyCache {
+    fn new(ruby: &Ruby) -> KeyCache {
+        KeyCache {
+            spans: [(0, 0); SLOTS],
+            keys: [ruby.qnil(); SLOTS],
+        }
+    }
+
+    #[inline]
+    fn slot(bytes: &[u8]) -> usize {
+        /* FNV-1a, folded to the table. */
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in bytes {
+            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+        }
+        usize::try_from(h).unwrap_or(0) % SLOTS
+    }
+
+    #[inline]
+    fn get(&self, s: &[u8], a: usize, b: usize) -> Option<Key> {
+        let bytes = s.get(a..b)?;
+        if bytes.len() > MAX_KEY {
+            return None;
+        }
+        let i = Self::slot(bytes);
+        let (ca, cb) = self.spans[i];
+        if cb == 0 {
+            return None;
+        }
+        let cached = s.get(usize::try_from(ca).ok()?..usize::try_from(cb).ok()?)?;
+        if cached != bytes {
+            return None;
+        }
+        let v = self.keys[i];
+        Some(match nupur::rb::Symbol::from_value(v) {
+            Some(sym) => Key::Sym(sym),
+            None => Key::Str(nupur::rb::RString::from_value(v)?),
+        })
+    }
+
+    #[inline]
+    fn put(&mut self, s: &[u8], a: usize, b: usize, key: Key) {
+        let Some(bytes) = s.get(a..b) else { return };
+        if bytes.is_empty() || bytes.len() > MAX_KEY {
+            return;
+        }
+        let (Ok(ca), Ok(cb)) = (u32::try_from(a), u32::try_from(b)) else {
+            return;
+        };
+        let i = Self::slot(bytes);
+        self.spans[i] = (ca, cb);
+        self.keys[i] = key.value();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Key {
+    Str(nupur::rb::RString),
+    Sym(nupur::rb::Symbol),
+}
+
+impl Key {
+    fn value(self) -> Value {
+        match self {
+            Key::Str(s) => s.as_value(),
+            Key::Sym(s) => s.as_value(),
+        }
+    }
+}
+
+fn key_name(key: Key) -> Result<String, Error> {
+    let s = match key {
+        Key::Str(s) => s,
+        Key::Sym(s) => s.name()?,
+    };
+    Ok(String::from_utf8_lossy(&nupur::string::read_bytes(s)?).into_owned())
+}
