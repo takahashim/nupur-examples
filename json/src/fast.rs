@@ -108,7 +108,8 @@ impl<'a, const V: usize> Parser<'a, V> {
     /// The one value the whole text holds, as a program.
     pub(super) fn fast_document(&mut self) -> Result<Value, Back> {
         let mut m = Machine::new(self.ruby);
-        let mut ops = [Op::HashClose; OPS];
+        /* A push of `false`, all of whose bytes are zero: cleared in place. */
+        let mut ops = [Op::Value(self.ruby.qfalse()); OPS];
         let mut e = Emit::new(self.ruby, &mut m, &mut ops);
         self.skip_ws()?;
         if self.pos >= self.s.len() {

@@ -89,7 +89,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             pos: 0,
             guard: nupur::stack::StackGuard::new(ruby),
             scratch: Vec::new(),
-            keys: KeyCache::new(),
+            keys: KeyCache::new(ruby, opts.symbolize_names),
             stack: [ruby.qnil(); V],
             top: 0,
             pend: [(0, 0, 0); PEND],
@@ -1094,9 +1094,15 @@ enum Text {
 /// a fifth of twitter.json's keys). It lives in the parser, on the stack of
 /// the `parse` call, where the GC sees the values; a key past `MAX_KEY`
 /// bytes is not kept.
+///
+/// An entry is empty while its span is: its key is `false` then, whose
+/// word is zero, so the table is cleared in place, not filled with a
+/// pattern. Each key is a Symbol under `symbolize_names`, else a String:
+/// the parse's options say which.
 struct KeyCache {
     spans: [(u32, u32); SLOTS],
-    keys: [Option<Key>; SLOTS],
+    keys: [Value; SLOTS],
+    symbols: bool,
 }
 
 const SET_BITS: u32 = 7;
@@ -1104,10 +1110,22 @@ const SLOTS: usize = 2 << SET_BITS;
 const MAX_KEY: usize = 48;
 
 impl KeyCache {
-    fn new() -> KeyCache {
+    fn new(ruby: &Ruby, symbols: bool) -> KeyCache {
         KeyCache {
             spans: [(0, 0); SLOTS],
-            keys: [None; SLOTS],
+            keys: [ruby.qfalse(); SLOTS],
+            symbols,
+        }
+    }
+
+    /// The key at `i`, typed as the parse makes its keys.
+    #[inline]
+    fn key(&self, i: usize) -> Option<Key> {
+        let v = *self.keys.get(i)?;
+        if self.symbols {
+            nupur::rb::Symbol::from_value(v).map(Key::Sym)
+        } else {
+            nupur::rb::RString::from_value(v).map(Key::Str)
         }
     }
 
@@ -1144,13 +1162,13 @@ impl KeyCache {
         }
         let i = Self::set(bytes);
         if self.holds(i, s, bytes) {
-            return *self.keys.get(i)?;
+            return self.key(i);
         }
         if self.holds(i + 1, s, bytes) {
             /* Used last now: first in its set. */
             self.spans.swap(i, i + 1);
             self.keys.swap(i, i + 1);
-            return *self.keys.get(i)?;
+            return self.key(i);
         }
         None
     }
@@ -1170,7 +1188,7 @@ impl KeyCache {
         self.keys.swap(i, i + 1);
         if let (Some(span), Some(k)) = (self.spans.get_mut(i), self.keys.get_mut(i)) {
             *span = (ca, cb);
-            *k = Some(key);
+            *k = key.value();
         }
     }
 }
