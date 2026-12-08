@@ -88,17 +88,16 @@ pub struct Generator<'a> {
 /// taken by another meanwhile. Two ways a set, the one used last first, as
 /// the parser's cache.
 pub struct KeyCache {
-    /// The key in each slot; `false` in an empty one, whose span is empty.
-    keys: [Value; KEY_SLOTS],
-    /// Where each key's text is in the output, its length (0 in an empty
-    /// slot: a key's text is at least its quotes), and whether it is a
-    /// Symbol.
-    spans: [(u32, u8, bool); KEY_SLOTS],
+    /// Each entry a key, where its text is in the output, the text's
+    /// length, and whether the key is a Symbol: a `nupur::stack::Table`'s,
+    /// made without clearing them and read only once written.
+    entries: nupur::stack::Table<(Value, u32, u8, bool), KEY_SLOTS>,
 }
 
 /// Two ways in each of 64 sets: the keys a document repeats are few (94 in
 /// twitter.json, the 64 most used of citm_catalog's 321 are 99% of its
-/// pairs), and the cache is cleared at each call - 2KB, every byte zero.
+/// pairs). Making the cache clears a mark an entry, not the entries: 2KB
+/// cleared at each call was a tenth of a small document's.
 const KEY_SET_BITS: u32 = 6;
 const KEY_SLOTS: usize = 2 << KEY_SET_BITS;
 /// The longest key text kept.
@@ -106,10 +105,9 @@ const KEY_MAX: usize = 64;
 
 impl KeyCache {
     #[inline(always)]
-    pub fn new(ruby: &Ruby) -> KeyCache {
+    pub fn new(_: &Ruby) -> KeyCache {
         KeyCache {
-            keys: [ruby.qfalse(); KEY_SLOTS],
-            spans: [(0, 0, false); KEY_SLOTS],
+            entries: nupur::stack::Table::new(),
         }
     }
 
@@ -118,11 +116,14 @@ impl KeyCache {
         usize::try_from(k.identity_hash() >> (64 - KEY_SET_BITS)).unwrap_or(0) * 2
     }
 
-    /// The slot `i` holds `k`.
+    /// What the slot `i` holds of `k`, if it holds `k`.
     #[inline(always)]
-    fn holds(&self, i: usize, k: Value) -> bool {
-        self.keys.get(i).is_some_and(|c| c.is(k))
-            && self.spans.get(i).is_some_and(|&(_, len, _)| len != 0)
+    fn holds(&self, i: usize, k: Value) -> Option<(usize, usize, bool)> {
+        let (key, at, len, sym) = self.entries.get(i)?;
+        if !key.is(k) {
+            return None;
+        }
+        Some((usize::try_from(at).ok()?, usize::from(len), sym))
     }
 
     /// Where the text written for `k` is in the output, its length, and
@@ -130,17 +131,13 @@ impl KeyCache {
     #[inline]
     fn get(&mut self, k: Value) -> Option<(usize, usize, bool)> {
         let i = Self::set(k);
-        let way = if self.holds(i, k) {
-            i
-        } else if self.holds(i + 1, k) {
-            self.keys.swap(i, i + 1);
-            self.spans.swap(i, i + 1);
-            i
-        } else {
-            return None;
-        };
-        let &(at, len, sym) = self.spans.get(way)?;
-        Some((usize::try_from(at).ok()?, usize::from(len), sym))
+        if let Some(found) = self.holds(i, k) {
+            return Some(found);
+        }
+        let found = self.holds(i + 1, k)?;
+        /* Used last now: first in its set. */
+        self.entries.swap(i, i + 1);
+        Some(found)
     }
 
     /// Keep where the text just written for `k` is.
@@ -153,12 +150,8 @@ impl KeyCache {
             return;
         };
         let i = Self::set(k);
-        self.keys.swap(i, i + 1);
-        self.spans.swap(i, i + 1);
-        if let (Some(key), Some(span)) = (self.keys.get_mut(i), self.spans.get_mut(i)) {
-            *key = k;
-            *span = (at, len, sym);
-        }
+        self.entries.swap(i, i + 1);
+        self.entries.set(i, (k, at, len, sym));
     }
 }
 
