@@ -66,6 +66,10 @@ pub fn append_within(out: &mut Vec<u8>, from: usize, n: usize) -> Result<bool, (
     let Some(end) = from.checked_add(n).filter(|&e| e <= out.len()) else {
         return Ok(false);
     };
+    /* Straight from where the bytes are, when 32 of them are there. */
+    if crate::bytes::put_again(out, from, n) {
+        return Ok(true);
+    }
     if out.capacity() - out.len() >= 32 {
         if let Some(buf) = out.get(from..end).and_then(pack) {
             if crate::bytes::put_block(out, &buf, n) {

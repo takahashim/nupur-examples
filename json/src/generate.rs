@@ -223,6 +223,16 @@ impl<'a> Generator<'a> {
         self.out.try_reserve(n).map_err(|_| no_memory())
     }
 
+    /// One byte, appended: a store, where [`put`](Self::put) packs a block
+    /// for it.
+    #[inline(always)]
+    fn put1(&mut self, c: u8) -> Result<(), Error> {
+        if crate::bytes::put_block(&mut self.out, &[c], 1) {
+            return Ok(());
+        }
+        self.put(&[c])
+    }
+
     #[inline(always)]
     fn put(&mut self, b: &[u8]) -> Result<(), Error> {
         escape::append(&mut self.out, b).map_err(|()| no_memory())
@@ -618,7 +628,7 @@ impl<'a> Generator<'a> {
             self.depth -= 1;
             return self.closed(opened, 0);
         }
-        self.put(b"[")?;
+        self.put1(b'[')?;
         let nl = !opts.array_nl.is_empty();
         if nl {
             self.put(&opts.array_nl)?;
@@ -641,7 +651,7 @@ impl<'a> Generator<'a> {
                 }
             }
             if i > 0 {
-                self.put(b",")?;
+                self.put1(b',')?;
                 if nl {
                     self.put(&opts.array_nl)?;
                 }
@@ -655,7 +665,7 @@ impl<'a> Generator<'a> {
             self.put(&opts.array_nl)?;
             self.put_indent(self.depth)?;
         }
-        self.put(b"]")?;
+        self.put1(b']')?;
         self.closed(opened, i)
     }
 
@@ -703,7 +713,7 @@ impl<'a> Generator<'a> {
             self.closed(opened, 0)?;
             return Ok(None);
         }
-        self.put(b"{")?;
+        self.put1(b'{')?;
         Ok(Some((depth, opened)))
     }
 
@@ -712,7 +722,7 @@ impl<'a> Generator<'a> {
     fn object_pair(&mut self, st: &mut Pairs, depth: u64, k: Value, v: Value) -> Result<(), Error> {
         let opts = self.opts;
         if st.pairs > 0 {
-            self.put(b",")?;
+            self.put1(b',')?;
         }
         if !opts.object_nl.is_empty() {
             self.put(&opts.object_nl)?;
@@ -722,7 +732,7 @@ impl<'a> Generator<'a> {
         if !opts.space_before.is_empty() {
             self.put(&opts.space_before)?;
         }
-        self.put(b":")?;
+        self.put1(b':')?;
         if !opts.space.is_empty() {
             self.put(&opts.space)?;
         }
@@ -747,7 +757,7 @@ impl<'a> Generator<'a> {
             self.put(&opts.object_nl)?;
             self.put_indent(self.depth)?;
         }
-        self.put(b"}")?;
+        self.put1(b'}')?;
         self.closed(opened, st.pairs)
     }
 
@@ -787,7 +797,7 @@ impl<'a> Generator<'a> {
                     return Ok(false);
                 }
                 if at > 0 {
-                    self.put(b",")?;
+                    self.put1(b',')?;
                     if nl {
                         self.put(&self.opts.array_nl)?;
                     }

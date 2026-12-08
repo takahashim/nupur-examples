@@ -42,6 +42,31 @@ pub fn put_block<const N: usize>(out: &mut Vec<u8>, block: &[u8; N], keep: usize
     true
 }
 
+/// The `keep` bytes of `out` from `from`, appended to it again, by a copy
+/// of 32 within it: `false`, and nothing appended, when `out` does not
+/// hold 32 bytes from `from`, has not 32 of room, or `keep` is past 32.
+///
+/// For a text written before and wanted again - a key, in a JSON writer:
+/// straight from where it is to the end, with no buffer between, which
+/// [`put_block`] would be handed.
+#[inline(always)]
+pub fn put_again(out: &mut Vec<u8>, from: usize, keep: usize) -> bool {
+    let len = out.len();
+    if keep > 32 || from.checked_add(32).is_none_or(|end| end > len) || out.capacity() - len < 32 {
+        return false;
+    }
+    // SAFETY: the 32 bytes from `from` are below `len`, so written; the 32
+    // from `len` are within the capacity (above), and past the first 32,
+    // so the two do not overlap. The new length is at most `len + 32`, and
+    // every byte below it is written: `out`'s own, then the copy.
+    unsafe {
+        let base = out.as_mut_ptr();
+        core::ptr::copy_nonoverlapping(base.add(from), base.add(len), 32);
+        out.set_len(len + keep);
+    }
+    true
+}
+
 /// A set of bytes: every byte below `below`, the bytes of `eq`, and - with
 /// `high` - every byte from 0x80 up.
 #[derive(Clone, Copy, Debug)]
@@ -409,7 +434,24 @@ fn swar_skip(s: &[u8], mut i: usize, set: &ByteSet) -> usize {
     reason = "test input, built freely"
 )]
 mod tests {
-    use super::{find, put_block, swar_skip, ByteSet};
+    use super::{find, put_again, put_block, swar_skip, ByteSet};
+
+    #[test]
+    fn put_again_copies_within_and_needs_both_blocks() {
+        let mut out = Vec::with_capacity(80);
+        out.extend_from_slice(b"0123456789abcdefghijklmnopqrstuvwxyzABCDEF");
+        assert!(put_again(&mut out, 2, 5));
+        assert_eq!(&out[42..], b"23456");
+        assert!(put_again(&mut out, 10, 32));
+        assert_eq!(&out[47..], b"abcdefghijklmnopqrstuvwxyzABCDEF");
+        /* 32 bytes from `from` must be written: 79 - 48 is 31. */
+        assert_eq!(out.len(), 79);
+        assert!(!put_again(&mut out, 48, 1));
+        assert!(!put_again(&mut out, 0, 33));
+        /* One byte of room is not 32. */
+        assert!(!put_again(&mut out, 0, 1));
+        assert_eq!(out.len(), 79);
+    }
 
     #[test]
     fn put_block_keeps_a_prefix_and_needs_the_whole_room() {
