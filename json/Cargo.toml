@@ -16,7 +16,9 @@ path = "src/lib.rs"
 [dependencies]
 # The binding layer, from a Nupur checkout beside this repository. A git
 # dependency with a `rev` replaces this once the trial settles.
-nupur = { path = "../../nupur/nupur" }
+# `machine`: the parser writes a document as a program for the layer's
+# machine (`src/fast.rs`), an unstable part of it.
+nupur = { path = "../../nupur/nupur", features = ["machine"] }
 
 [workspace]
 

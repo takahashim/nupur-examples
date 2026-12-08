@@ -1,10 +1,10 @@
-//! The parse as a program: each value an `Op` for a `nupur::build::Machine`,
+//! The parse as a program: each value an `Op` for a `nupur::machine::Machine`,
 //! run a buffer at a time, one protected call each. What the program cannot
 //! say - a nesting deeper than its stack, a duplicate key to name - sends
 //! the parse back to the start, read by the parser value by value.
 
 use super::*;
-use nupur::build::{Machine, Op, Program, Stopped};
+use nupur::machine::{Machine, Op, Program, Stopped};
 
 /// Ops gathered before a run.
 const OPS: usize = 256;
