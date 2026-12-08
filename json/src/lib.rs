@@ -259,17 +259,32 @@ fn parse_source(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * ASCII-8BIT source, read as UTF-8 bytes as the json gem reads it, is
      * checked by std's validator. */
     let known = source.scanned_utf8()?;
+    /* The closure answers the value alone and leaves an error here: a
+     * `Result` of an `Error` (0x110 bytes) is copied whole as it is handed
+     * back, on every call, success or not. */
+    let mut failed = None;
     let doc = source.with_locked_bytes(|bytes| {
         if !known && core::str::from_utf8(bytes).is_err() {
-            return Err(errors::parser_error("source is not valid UTF-8"));
+            failed = Some(errors::parser_error("source is not valid UTF-8"));
+            return None;
         }
-        parse::DocumentParser::new(ruby, &opts, bytes).document()
+        match parse::DocumentParser::new(ruby, &opts, bytes).document() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                failed = Some(e);
+                None
+            }
+        }
     })?;
-    #[cfg(feature = "gc_probe")]
-    if let Ok(v) = &doc {
-        probe::record(ruby, *v)?;
+    match doc {
+        Some(v) => {
+            #[cfg(feature = "gc_probe")]
+            probe::record(ruby, v)?;
+            Ok(v)
+        }
+        None => Err(failed
+            .unwrap_or_else(|| nupur::rb::error::internal_error("a parse failed with no error"))),
     }
-    doc
 }
 
 /// The source length from which a parse first clears the stack below it:
