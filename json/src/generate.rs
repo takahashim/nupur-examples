@@ -290,8 +290,38 @@ impl<'a> Generator<'a> {
             Kind::False => self.word(crate::tape::Entry::False, b"false"),
             Kind::Fixnum(n) => self.fixnum(n),
             Kind::Float(f) => self.float(f.to_f64()),
+            Kind::String(s) => self.plain_string(v, s, k),
             _ => self.nested(v, k),
         }
+    }
+
+    /// A String element: here when it is the common one - a String exactly,
+    /// read as UTF-8 bytes, which Ruby has found valid already, with no tape
+    /// to note it in - written in place as [`Self::string`] writes it; any
+    /// other by [`Self::nested`], whose frame the common one does not pay.
+    #[inline(always)]
+    fn plain_string(&mut self, v: Value, s: RString, k: Kind) -> Result<(), Error> {
+        if self.rec.is_some()
+            || !s.reads_as_utf8_bytes()
+            || !s.cached_utf8()
+            || !v.has_class(self.ruby.class_string())
+        {
+            return self.nested(v, k);
+        }
+        let mode = Mode {
+            script_safe: self.opts.script_safe,
+            ascii_only: self.opts.ascii_only,
+        };
+        let out = &mut self.out;
+        #[cfg_attr(
+            dylint_lib = "nupur_lints",
+            allow(
+                ruby_in_gvl_released_body,
+                reason = "escape.rs imports nothing of Nupur's or Ruby's: it reads bytes and writes bytes"
+            )
+        )]
+        let written = s.with_bytes(|b| escape::write_quoted(b, mode, out));
+        written.map_err(|()| no_memory())
     }
 
     /// `nil`, `true` or `false`: its entry noted and its text written.
