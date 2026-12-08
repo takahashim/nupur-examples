@@ -433,11 +433,15 @@ pub fn write(d: f64, out: &mut Vec<u8>) {
         let (nd, k) = grisu2(bits, &mut digits);
         emit_digits(&digits, nd, k, neg, &mut b, &mut n);
     }
-    /* All 32 bytes the text may take, then cut to the text: a copy of a
-     * width the compiler knows, not a call. */
-    let len = out.len();
-    out.extend_from_slice(&b[..32]);
-    out.truncate(len + n.min(32));
+    /* All 32 bytes the text may take stored, the text's length kept: a
+     * store of a width the compiler knows, not a call. */
+    let n = n.min(32);
+    let stored = b
+        .first_chunk::<32>()
+        .is_some_and(|block| crate::bytes::put_block(out, block, n));
+    if !stored {
+        out.extend_from_slice(b.get(..n).unwrap_or_default());
+    }
 }
 
 #[cfg(test)]

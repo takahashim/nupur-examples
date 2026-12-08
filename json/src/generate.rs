@@ -1031,16 +1031,20 @@ const ASCII_ZEROS: u64 = 0x3030_3030_3030_3030;
 fn put_head(out: &mut Vec<u8>, v: u64) {
     let d = digits8(v);
     let skip = if d == 0 { 7 } else { d.trailing_zeros() / 8 };
-    let text = (d + ASCII_ZEROS) >> (8 * skip);
-    let at = out.len();
-    out.extend_from_slice(&text.to_le_bytes());
-    out.truncate(at + 8 - skip as usize);
+    let text = ((d + ASCII_ZEROS) >> (8 * skip)).to_le_bytes();
+    let keep = 8 - skip as usize;
+    if !crate::bytes::put_block(out, &text, keep) {
+        out.extend_from_slice(text.get(..keep).unwrap_or_default());
+    }
 }
 
 /// `v`, below 10^8, as all eight digits, appended to `out`.
 #[inline(always)]
 fn put_eight(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&(digits8(v) + ASCII_ZEROS).to_le_bytes());
+    let text = (digits8(v) + ASCII_ZEROS).to_le_bytes();
+    if !crate::bytes::put_block(out, &text, 8) {
+        out.extend_from_slice(&text);
+    }
 }
 
 pub fn itoa_buf() -> [u8; 24] {

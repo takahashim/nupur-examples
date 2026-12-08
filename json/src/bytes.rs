@@ -8,8 +8,39 @@
 //! time. The one `unsafe` per path is the load of a 16-byte array; the
 //! tests hold the scan to the scalar definition, byte for byte, over random
 //! input.
+//!
+//! And the other end of the same trade: a block of a fixed width stored
+//! into a `Vec`'s spare room ([`put_block`]), the one other `unsafe` here.
 
 #![allow(unsafe_code)]
+
+/// The first `keep` bytes of `block` appended to `out`, by a store of all
+/// `N` into its spare room: `false`, and nothing stored, when `out` has
+/// not `N` bytes of room, or `keep` is past `N`.
+///
+/// A writer of short texts stores a whole block and keeps the text's
+/// length of it: a store of a width the compiler knows is a few
+/// instructions, where one of the text's length is a call to `memmove`.
+/// `Vec::extend_from_slice` then `truncate` say the same, but are that few
+/// instructions only while the compiler inlines them - which it does not
+/// in a build of one codegen unit, where a JSON writer ran half again as
+/// long.
+#[inline(always)]
+pub fn put_block<const N: usize>(out: &mut Vec<u8>, block: &[u8; N], keep: usize) -> bool {
+    let len = out.len();
+    if out.capacity() - len < N || keep > N {
+        return false;
+    }
+    // SAFETY: `out` has `N` bytes of room past `len` (above), in its own
+    // allocation, which `block` - borrowed apart from `out` - is no part
+    // of. The new length is at most `len + N`, within the capacity, and
+    // every byte below it is written: `out`'s own, then `block`'s.
+    unsafe {
+        core::ptr::copy_nonoverlapping(block.as_ptr(), out.as_mut_ptr().add(len), N);
+        out.set_len(len + keep);
+    }
+    true
+}
 
 /// A set of bytes: every byte below `below`, the bytes of `eq`, and - with
 /// `high` - every byte from 0x80 up.
@@ -378,7 +409,30 @@ fn swar_skip(s: &[u8], mut i: usize, set: &ByteSet) -> usize {
     reason = "test input, built freely"
 )]
 mod tests {
-    use super::{find, swar_skip, ByteSet};
+    use super::{find, put_block, swar_skip, ByteSet};
+
+    #[test]
+    fn put_block_keeps_a_prefix_and_needs_the_whole_room() {
+        let mut out = Vec::with_capacity(20);
+        out.extend_from_slice(b"ab");
+        assert!(put_block(&mut out, b"0123456789abcdef", 3));
+        assert_eq!(out, b"ab012");
+        assert!(put_block(&mut out, b"XYZ", 0));
+        assert_eq!(out, b"ab012");
+        /* 15 bytes of room left: not a block of 16, and nothing changes. */
+        assert_eq!(out.capacity() - out.len(), 15);
+        assert!(!put_block(&mut out, b"0123456789abcdef", 1));
+        assert!(
+            !put_block(&mut out, b"xy", 3),
+            "more kept than the block holds"
+        );
+        assert_eq!(out, b"ab012");
+        assert!(put_block(&mut out, b"0123456789abcde", 15));
+        assert_eq!(out, b"ab0120123456789abcde");
+        assert_eq!(out.len(), out.capacity());
+        assert!(!put_block(&mut out, b"z", 1));
+        assert!(put_block(&mut out, &[], 0));
+    }
 
     /// [`find`] over the plain-Rust path instead of the vector one.
     fn find_swar(s: &[u8], from: usize, set: &ByteSet) -> usize {

@@ -42,23 +42,16 @@ fn pack(b: &[u8]) -> Option<[u8; 32]> {
     Some(buf)
 }
 
-/// `n` bytes of `buf` appended to `out`, which has room for all 32: one
-/// fixed-size store, cut back - no reallocation.
-#[inline(always)]
-fn put_packed(out: &mut Vec<u8>, buf: &[u8; 32], n: usize) {
-    let at = out.len();
-    out.extend_from_slice(buf);
-    out.truncate(at + n);
-}
-
 /// `b` appended to `out`, its room reserved fallibly: up to 32 bytes, with
-/// that much room already, without a call ([`pack`]).
+/// that much room already, as one block ([`pack`], `bytes::put_block`) and
+/// no call.
 #[inline(always)]
 pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
     if out.capacity() - out.len() >= 32 {
         if let Some(buf) = pack(b) {
-            put_packed(out, &buf, b.len());
-            return Ok(());
+            if crate::bytes::put_block(out, &buf, b.len()) {
+                return Ok(());
+            }
         }
     }
     out.try_reserve(b.len()).map_err(|_| ())?;
@@ -75,8 +68,9 @@ pub fn append_within(out: &mut Vec<u8>, from: usize, n: usize) -> Result<bool, (
     };
     if out.capacity() - out.len() >= 32 {
         if let Some(buf) = out.get(from..end).and_then(pack) {
-            put_packed(out, &buf, n);
-            return Ok(true);
+            if crate::bytes::put_block(out, &buf, n) {
+                return Ok(true);
+            }
         }
     }
     out.try_reserve(n).map_err(|_| ())?;
@@ -133,10 +127,9 @@ pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
             let close = u32::try_from(8 * (n + 1)).unwrap_or(0);
             let quoted =
                 (u128::from_le_bytes(block) << 8) | u128::from(b'"') | (u128::from(b'"') << close);
-            let at = out.len();
-            out.extend_from_slice(&quoted.to_le_bytes());
-            out.truncate(at + n + 2);
-            return Ok(());
+            if crate::bytes::put_block(out, &quoted.to_le_bytes(), n + 2) {
+                return Ok(());
+            }
         }
     }
     write_quoted_long(s, mode, out)
