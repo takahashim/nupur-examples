@@ -910,17 +910,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             }
         }
         let mut mantissa: u64 = 0;
-        let digits = |i: &mut usize, acc: &mut u64| {
-            let from = *i;
-            while let Some(&d) = s.get(*i) {
-                if !d.is_ascii_digit() {
-                    break;
-                }
-                *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
-                *i += 1;
-            }
-            *i - from
-        };
+        let digits = |i: &mut usize, acc: &mut u64| scan_digits(s, i, acc);
         let int_start = i;
         let mut mantissa_digits = digits(&mut i, &mut mantissa);
         let bad = mantissa_digits == 0 || (mantissa_digits > 1 && s.get(int_start) == Some(&b'0'));
@@ -1041,6 +1031,66 @@ const VSTACK: usize = 2048;
 
 /// The most strings left to be made at once ([`Parser::make_pending`]).
 const PEND: usize = 32;
+
+/// The run of digits of `s` at `*i`, added to `acc` (wrapping, as the json
+/// gem's: a run too long for it is read again from its text), `*i` left
+/// past it: how many there were.
+///
+/// Eight bytes at a time, as the json gem reads them (Lemire's "parsing
+/// eight digits"): one test says whether all eight are digits, or how many
+/// of the first are, and eight are valued with three multiplies.
+#[inline(always)]
+fn scan_digits(s: &[u8], i: &mut usize, acc: &mut u64) -> usize {
+    const ALL: u64 = 0x3333_3333_3333_3333;
+    const HI: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+    let from = *i;
+    while let Some(chunk) = s.get(*i..*i + 8) {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(chunk);
+        let w = u64::from_le_bytes(b);
+        /* A byte is a digit when its high nibble is 3 and adding 6 leaves
+         * it 3. */
+        let m = (w & HI) | ((w.wrapping_add(0x0606_0606_0606_0606) & HI) >> 4);
+        if m == ALL {
+            *acc = acc.wrapping_mul(100_000_000).wrapping_add(eight_digits(w));
+            *i += 8;
+            continue;
+        }
+        /* The first `n` are digits, fewer than eight: moved to the end of a
+         * word whose start is filled with '0's, they are valued as eight,
+         * with no multiply a digit. */
+        let n = (m ^ ALL).trailing_zeros() / 8;
+        if n > 0 {
+            let x = (w << (64 - 8 * n)) | (0x3030_3030_3030_3030 >> (8 * n));
+            let scale = POW10.get(n as usize).copied().unwrap_or(1);
+            *acc = acc.wrapping_mul(scale).wrapping_add(eight_digits(x));
+            *i += n as usize;
+        }
+        return *i - from;
+    }
+    /* Fewer than eight bytes of input left. */
+    while let Some(&d) = s.get(*i) {
+        if !d.is_ascii_digit() {
+            break;
+        }
+        *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+        *i += 1;
+    }
+    *i - from
+}
+
+/// The value of eight ASCII digits loaded little-endian, the first lowest.
+#[inline(always)]
+fn eight_digits(w: u64) -> u64 {
+    const MASK: u64 = 0x0000_00FF_0000_00FF;
+    const MUL1: u64 = 0x000F_4240_0000_0064; // 100 + (1_000_000 << 32)
+    const MUL2: u64 = 0x0000_2710_0000_0001; // 1 + (10_000 << 32)
+    let v = w.wrapping_sub(0x3030_3030_3030_3030);
+    let v = v.wrapping_mul(10).wrapping_add(v >> 8);
+    ((v & MASK).wrapping_mul(MUL1)).wrapping_add(((v >> 16) & MASK).wrapping_mul(MUL2)) >> 32
+}
+
+const POW10: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
 
 /// The input's bytes between offsets `a` and `b`.
 #[inline]
