@@ -841,7 +841,42 @@ impl<'a> Generator<'a> {
             let key = self.key(k, kinds)?;
             return self.string(key);
         }
+        /* The usual key - a String exactly, or a Symbol, whose text is
+         * read as UTF-8 and found valid already - written here as
+         * [`Self::plain_string`] writes a value: what [`Self::key`] and
+         * [`Self::string`] would do for it, without their frames, which a
+         * document of many keys seen once paid for each. */
         let ruby = self.ruby;
+        let usual = match (RString::from_value(k), Symbol::from_value(k)) {
+            (Some(s), _) if k.has_class(ruby.class_string()) => Some((s, false)),
+            (_, Some(sym)) => Some((sym.name()?, true)),
+            _ => None,
+        };
+        if let Some((text, sym)) = usual {
+            if text.reads_as_utf8_bytes() && text.cached_utf8() {
+                kinds.note(sym);
+                let mode = Mode {
+                    script_safe: self.opts.script_safe,
+                    ascii_only: self.opts.ascii_only,
+                };
+                let start = self.out.len();
+                let out = &mut self.out;
+                #[cfg_attr(
+                    dylint_lib = "nupur_lints",
+                    allow(
+                        ruby_in_gvl_released_body,
+                        reason = "escape.rs imports nothing of Nupur's or Ruby's: it reads bytes and writes bytes"
+                    )
+                )]
+                let written = text.with_bytes(|b| escape::write_quoted(b, mode, out));
+                written.map_err(|()| no_memory())?;
+                /* A frozen String only, as below. */
+                if sym || k.is_frozen() {
+                    self.keys.put(k, start, self.out.len() - start, sym);
+                }
+                return Ok(());
+            }
+        }
         /* A frozen String only: a Hash compared by identity keeps its
          * String keys as they are, which a `to_json` could change. */
         let plain = k.has_class(ruby.class_string()) && k.is_frozen();
