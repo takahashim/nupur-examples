@@ -89,7 +89,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             pos: 0,
             guard: nupur::stack::StackGuard::new(ruby),
             scratch: Vec::new(),
-            keys: KeyCache::new(ruby, opts.symbolize_names),
+            keys: KeyCache::new(opts.symbolize_names),
             stack: [ruby.qnil(); V],
             top: 0,
             pend: [(0, 0, 0); PEND],
@@ -1095,13 +1095,12 @@ enum Text {
 /// the `parse` call, where the GC sees the values; a key past `MAX_KEY`
 /// bytes is not kept.
 ///
-/// An entry is empty while its span is: its key is `false` then, whose
-/// word is zero, so the table is cleared in place, not filled with a
-/// pattern. Each key is a Symbol under `symbolize_names`, else a String:
-/// the parse's options say which.
+/// Its entries are a `nupur::stack::Table`'s, made without clearing them,
+/// each read only once written. Each key is a Symbol under
+/// `symbolize_names`, else a String: the parse's options say which.
 struct KeyCache {
-    spans: [(u32, u32); SLOTS],
-    keys: [Value; SLOTS],
+    /// A key's bytes' offsets in the input, and its value.
+    entries: nupur::stack::Table<(u32, u32, Value), SLOTS>,
     symbols: bool,
 }
 
@@ -1110,18 +1109,16 @@ const SLOTS: usize = 2 << SET_BITS;
 const MAX_KEY: usize = 48;
 
 impl KeyCache {
-    fn new(ruby: &Ruby, symbols: bool) -> KeyCache {
+    fn new(symbols: bool) -> KeyCache {
         KeyCache {
-            spans: [(0, 0); SLOTS],
-            keys: [ruby.qfalse(); SLOTS],
+            entries: nupur::stack::Table::new(),
             symbols,
         }
     }
 
-    /// The key at `i`, typed as the parse makes its keys.
+    /// `v` typed as the parse makes its keys.
     #[inline]
-    fn key(&self, i: usize) -> Option<Key> {
-        let v = *self.keys.get(i)?;
+    fn key(&self, v: Value) -> Option<Key> {
         if self.symbols {
             nupur::rb::Symbol::from_value(v).map(Key::Sym)
         } else {
@@ -1142,16 +1139,14 @@ impl KeyCache {
         usize::try_from(set).unwrap_or(0) * 2
     }
 
-    /// Whether the entry `i` is the key `bytes` of the input `s`.
+    /// The key at entry `i`, if it is the key `bytes` of the input `s`.
     #[inline]
-    fn holds(&self, i: usize, s: &[u8], bytes: &[u8]) -> bool {
-        let Some(&(ca, cb)) = self.spans.get(i) else {
-            return false;
-        };
+    fn holds(&self, i: usize, s: &[u8], bytes: &[u8]) -> Option<Value> {
+        let (ca, cb, v) = self.entries.get(i)?;
         let (Ok(ca), Ok(cb)) = (usize::try_from(ca), usize::try_from(cb)) else {
-            return false;
+            return None;
         };
-        cb - ca == bytes.len() && s.get(ca..cb) == Some(bytes)
+        (cb - ca == bytes.len() && s.get(ca..cb) == Some(bytes)).then_some(v)
     }
 
     #[inline]
@@ -1161,14 +1156,13 @@ impl KeyCache {
             return None;
         }
         let i = Self::set(bytes);
-        if self.holds(i, s, bytes) {
-            return self.key(i);
+        if let Some(v) = self.holds(i, s, bytes) {
+            return self.key(v);
         }
-        if self.holds(i + 1, s, bytes) {
+        if let Some(v) = self.holds(i + 1, s, bytes) {
             /* Used last now: first in its set. */
-            self.spans.swap(i, i + 1);
-            self.keys.swap(i, i + 1);
-            return self.key(i);
+            self.entries.swap(i, i + 1);
+            return self.key(v);
         }
         None
     }
@@ -1184,12 +1178,8 @@ impl KeyCache {
         };
         let i = Self::set(bytes);
         /* The set's first entry moves second, its second is dropped. */
-        self.spans.swap(i, i + 1);
-        self.keys.swap(i, i + 1);
-        if let (Some(span), Some(k)) = (self.spans.get_mut(i), self.keys.get_mut(i)) {
-            *span = (ca, cb);
-            *k = key.value();
-        }
+        self.entries.swap(i, i + 1);
+        self.entries.set(i, (ca, cb, key.value()));
     }
 }
 
