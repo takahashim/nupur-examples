@@ -226,7 +226,7 @@ RSpec.describe NupurArgon2 do
           NupurArgon2.verify("pw#{i}", phc)
         end
       end
-      expect(rs.map { |r| Ractor.respond_to?(:value) ? r.value : r.take }).to all(be(true))
+      expect(rs.map { |r| r.respond_to?(:value) ? r.value : r.take }).to all(be(true))
     end
   end
 end
