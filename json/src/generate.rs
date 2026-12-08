@@ -485,11 +485,9 @@ impl<'a> Generator<'a> {
 
     #[inline(always)]
     fn fixnum(&mut self, n: Integer) -> Result<(), Error> {
-        let mut buf = itoa_buf();
         let n = n.to_i64()?;
         self.note(crate::tape::Entry::Int(n))?;
-        let s = itoa(n, &mut buf);
-        self.put(s)
+        write_int(n, &mut self.out).map_err(|()| no_memory())
     }
 
     fn bignum(&mut self, n: Integer) -> Result<(), Error> {
@@ -983,6 +981,68 @@ pub fn utf8_text(ruby: &Ruby, s: RString) -> Result<nupur::utf8_copy::Utf8Copy, 
     })
 }
 
+/// `n` in decimal, appended to `out`: eight digits at a time, worked out
+/// in a register and stored as one word. Digits written to a buffer two at
+/// a time and copied from it a word at a time wait for the small stores to
+/// land, which cost an integer more than its division.
+#[inline(always)]
+pub fn write_int(n: i64, out: &mut Vec<u8>) -> Result<(), ()> {
+    const E8: u64 = 100_000_000;
+    /* A sign and at most 20 digits; each store below is 8 bytes. */
+    out.try_reserve(32).map_err(|_| ())?;
+    if n < 0 {
+        out.push(b'-');
+    }
+    let m = n.unsigned_abs();
+    if m < E8 {
+        put_head(out, m);
+    } else if m < E8 * E8 {
+        put_head(out, m / E8);
+        put_eight(out, m % E8);
+    } else {
+        let low = m % (E8 * E8);
+        put_head(out, m / (E8 * E8));
+        put_eight(out, low / E8);
+        put_eight(out, low % E8);
+    }
+    Ok(())
+}
+
+/// The eight decimal digits of `v`, below 10^8, a byte each, the first in
+/// the lowest byte: `v` split in halves three times, each a multiply and a
+/// shift that divide every lane of the word at once.
+#[inline(always)]
+fn digits8(v: u64) -> u64 {
+    /* Two numbers below 10^4, in 32-bit lanes. */
+    let y = (v / 10_000) | ((v % 10_000) << 32);
+    /* Four below 100, in 16-bit lanes: 10486 / 2^20 is 1/100 for them. */
+    let t = ((y.wrapping_mul(10_486)) >> 20) & 0x0000_007F_0000_007F;
+    let y = t | (y.wrapping_sub(t.wrapping_mul(100)) << 16);
+    /* Eight digits, in bytes: 103 / 2^10 is 1/10 below 100. */
+    let t = ((y.wrapping_mul(103)) >> 10) & 0x000F_000F_000F_000F;
+    t | (y.wrapping_sub(t.wrapping_mul(10)) << 8)
+}
+
+const ASCII_ZEROS: u64 = 0x3030_3030_3030_3030;
+
+/// `v`, below 10^8, as its digits with no leading zero (one digit for 0),
+/// appended to `out`, which has room for eight bytes.
+#[inline(always)]
+fn put_head(out: &mut Vec<u8>, v: u64) {
+    let d = digits8(v);
+    let skip = if d == 0 { 7 } else { d.trailing_zeros() / 8 };
+    let text = (d + ASCII_ZEROS) >> (8 * skip);
+    let at = out.len();
+    out.extend_from_slice(&text.to_le_bytes());
+    out.truncate(at + 8 - skip as usize);
+}
+
+/// `v`, below 10^8, as all eight digits, appended to `out`.
+#[inline(always)]
+fn put_eight(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&(digits8(v) + ASCII_ZEROS).to_le_bytes());
+}
+
 pub fn itoa_buf() -> [u8; 24] {
     [0u8; 24]
 }
@@ -1020,4 +1080,53 @@ pub fn itoa(n: i64, buf: &mut [u8; 24]) -> &[u8] {
         buf[at] = b'-';
     }
     &buf[at..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_int;
+
+    fn text(n: i64) -> String {
+        let mut out = Vec::new();
+        write_int(n, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn write_int_is_the_decimal_form() {
+        for n in [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            99_999_999,
+            100_000_000,
+            100_000_001,
+            9_999_999_999_999_999,
+            10_000_000_000_000_000,
+            10_000_000_000_000_001,
+            i64::MAX,
+            i64::MIN,
+            i64::MIN + 1,
+            -1,
+            -100_000_000,
+        ] {
+            assert_eq!(text(n), n.to_string());
+        }
+        /* Every length, and every digit in every place of a block. */
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..2_000_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let n = (x >> (x % 64)) as i64;
+            assert_eq!(text(n), n.to_string());
+            assert_eq!(text(n.wrapping_neg()), n.wrapping_neg().to_string());
+        }
+        for v in (0..100_000_000i64).step_by(7) {
+            assert_eq!(text(v), v.to_string());
+        }
+    }
 }
