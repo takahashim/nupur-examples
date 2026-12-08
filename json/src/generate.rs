@@ -566,6 +566,19 @@ impl<'a> Generator<'a> {
          * nothing in strict mode can change it, but a `to_json` could. */
         let mut i = 0;
         while i < a.len() {
+            let v = a.entry(i);
+            if let Some(h) = RHash::from_value(v)
+                .filter(|h| h.len() <= RUN_PAIRS && v.has_class(self.ruby.class_hash()))
+            {
+                /* A run of Hashes - an Array of records - walked in one
+                 * protected call, its separators its own; the live loop
+                 * goes on from where it stopped. */
+                let done = self.hash_run(a, i, h, depth)?;
+                if done > 0 {
+                    i += done;
+                    continue;
+                }
+            }
             if i > 0 {
                 self.put(b",")?;
                 if nl {
@@ -573,7 +586,7 @@ impl<'a> Generator<'a> {
                 }
             }
             self.put_indent(depth)?;
-            self.value(a.entry(i))?;
+            self.value(v)?;
             i += 1;
         }
         self.depth -= 1;
@@ -675,6 +688,64 @@ impl<'a> Generator<'a> {
         }
         self.put(b"}")?;
         self.closed(opened, st.pairs)
+    }
+
+    /// The Hashes from `a[i]` on - `first`, `a[i]` itself, and those of the
+    /// builtin class after it, up to [`RUN`] - written in one walk
+    /// ([`nupur::hash::foreach_seq`]), which pays one protected call for
+    /// them all, not one each. The Array is asked again at each Hash, as the
+    /// live loop asks it, and the walk stops at one a `to_json` took away
+    /// or changed. The Hashes written.
+    fn hash_run(&mut self, a: RArray, i: usize, first: RHash, depth: u64) -> Result<usize, Error> {
+        let hash_class = self.ruby.class_hash();
+        let is_run = |v: Value| match RHash::from_value(v) {
+            Some(h) if v.has_class(hash_class) && h.len() <= RUN_PAIRS => Some(h),
+            _ => None,
+        };
+        /* On the stack, where the GC sees them. */
+        let mut run = [first; RUN];
+        let mut n = 1;
+        while n < RUN && i + n < a.len() {
+            match is_run(a.entry(i + n)) {
+                Some(h) => run[n] = h,
+                None => break,
+            }
+            n += 1;
+        }
+        if n < 2 {
+            /* One Hash saves no call, and its pairs would pay the run's
+             * steps: the live loop writes it. */
+            return Ok(0);
+        }
+        let nl = !self.opts.array_nl.is_empty();
+        let mut cur: Option<(u64, Option<crate::tape::Opened>, Pairs)> = None;
+        nupur::hash::foreach_seq(self.ruby, &run[..n], |step| match step {
+            nupur::hash::Step::Begin(j) => {
+                let (at, h) = (i + j, run[j]);
+                if at >= a.len() || !is_run(a.entry(at)).is_some_and(|e| e.is(h)) {
+                    return Ok(false);
+                }
+                if at > 0 {
+                    self.put(b",")?;
+                    if nl {
+                        self.put(&self.opts.array_nl)?;
+                    }
+                }
+                self.put_indent(depth)?;
+                cur = self
+                    .object_open(h.is_empty())?
+                    .map(|(d, o)| (d, o, Pairs::default()));
+                Ok(true)
+            }
+            nupur::hash::Step::Pair(k, v) => match &mut cur {
+                Some((d, _, st)) => self.object_pair(st, *d, k, v).map(|()| true),
+                None => Ok(false),
+            },
+            nupur::hash::Step::End(j) => match cur.take() {
+                Some((_, o, st)) => self.object_close(run[j], &st, o).map(|()| true),
+                None => Ok(true),
+            },
+        })
     }
 
     /// The key `k`, quoted: from the cache when it was written before (and
@@ -796,6 +867,14 @@ fn json_state_class(ruby: &Ruby) -> Result<Option<RClass>, Error> {
 
 /// Whether one Hash's keys are both Strings and Symbols, which could spell
 /// one name twice.
+/// The most Hashes of an Array written in one walk.
+const RUN: usize = 32;
+
+/// The most pairs of a Hash written in a run: the protected call a run
+/// saves is worth a small Hash's walk, not a large one's, whose pairs pay
+/// the run's steps.
+const RUN_PAIRS: usize = 16;
+
 /// The pairs of the Hash being written, counted, and its keys' kinds.
 #[derive(Default)]
 struct Pairs {
