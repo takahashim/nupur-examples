@@ -63,6 +63,13 @@ pub struct Parser<'a> {
     /// stood when it began.
     stack: [Value; VSTACK],
     top: usize,
+    /// Strings with no escape whose Strings are not made yet: each the
+    /// stack slot it goes in and its bytes' offsets in the input, in the
+    /// order of their slots. They are made a container at a time
+    /// ([`make_pending`](Self::make_pending)), one protected call for all,
+    /// before the container is.
+    pend: [(u32, u32, u32); PEND],
+    npend: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -77,6 +84,8 @@ impl<'a> Parser<'a> {
             keys: KeyCache::new(),
             stack: [ruby.qnil(); VSTACK],
             top: 0,
+            pend: [(0, 0, 0); PEND],
+            npend: 0,
         }
     }
 
@@ -313,14 +322,22 @@ impl<'a> Parser<'a> {
         let mut a: Option<nupur::rb::RArray> = None;
         loop {
             self.skip_ws()?;
-            let v = self.value(depth)?;
+            let (mut v, span) = self.element(depth)?;
             if self.top - base == BATCH || self.top == VSTACK {
+                self.make_pending(base)?;
                 a = Some(flush_array(
                     ruby,
                     a,
                     self.stack.get(base..self.top).unwrap_or_default(),
                 )?);
                 self.top = base;
+            }
+            if let Some(span) = span {
+                if self.top < VSTACK {
+                    self.defer(self.top, span)?;
+                } else {
+                    v = self.make_span(span)?;
+                }
             }
             self.push(v, &mut a)?;
             self.skip_ws()?;
@@ -345,6 +362,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        self.make_pending(base)?;
         let pending = self.stack.get(base..self.top).unwrap_or_default();
         let a = if !pending.is_empty() || a.is_none() {
             flush_array(ruby, a, pending)?
@@ -379,6 +397,7 @@ impl<'a> Parser<'a> {
         match self.object_body(depth, true) {
             Err(Dup) => {
                 self.top = base;
+                self.drop_pending(base);
                 /* A duplicate key was in one of the batches. Read the object
                  * again pair by pair, which finds the first one and words
                  * the error with it; the text is the same, so it will. */
@@ -426,11 +445,19 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             self.skip_ws()?;
-            let v = self.value(depth)?;
+            let on_stack = batched && self.top + 2 <= VSTACK;
+            let (v, span) = if on_stack {
+                self.element(depth)?
+            } else {
+                (self.value(depth)?, None)
+            };
             expected += 1;
-            if batched && self.top + 2 <= VSTACK {
+            if on_stack {
                 if self.top - base == 2 * BATCH {
                     self.flush_object(&mut h, base, expected - 1)?;
+                }
+                if let Some(span) = span {
+                    self.defer(self.top + 1, span)?;
                 }
                 self.stack[self.top] = key.value();
                 self.stack[self.top + 1] = v;
@@ -476,6 +503,7 @@ impl<'a> Parser<'a> {
             }
         }
         /* The last batch goes in as the Hash is shown: one protected call. */
+        self.make_pending(base)?;
         let pairs = self.stack.get(base..self.top).unwrap_or_default();
         let made = h.finish_with(pairs)?;
         self.top = base;
@@ -494,6 +522,7 @@ impl<'a> Parser<'a> {
         base: usize,
         expected: usize,
     ) -> Result<(), ObjectError> {
+        self.make_pending(base)?;
         let pairs = self.stack.get(base..self.top).unwrap_or_default();
         h.insert_pairs(pairs)?;
         self.top = base;
@@ -663,6 +692,127 @@ impl<'a> Parser<'a> {
         Ok(s.as_value())
     }
 
+    /// The value at the cursor, for a container that keeps it on the value
+    /// stack: a string with no escape is answered as its bytes' offsets,
+    /// its String left to be made with the container's others
+    /// ([`defer`](Self::defer)), and anything else as made. A frozen
+    /// parse's strings are interned, one at a time.
+    #[inline(always)]
+    fn element(&mut self, depth: u64) -> Result<(Value, Option<(u32, u32)>), Error> {
+        if self.peek() == Some(b'"') && !self.opts.freeze {
+            let t = self.string()?;
+            if let Text::Input(a, b) = t {
+                if let (Ok(a), Ok(b)) = (u32::try_from(a), u32::try_from(b)) {
+                    return Ok((self.ruby.qnil(), Some((a, b))));
+                }
+            }
+            return Ok((self.make_string(t)?, None));
+        }
+        Ok((self.value(depth)?, None))
+    }
+
+    /// The String of the input's bytes between `span`'s offsets.
+    fn make_span(&mut self, (a, b): (u32, u32)) -> Result<Value, Error> {
+        let bytes = span_bytes(self.s, a, b);
+        /* The source is UTF-8. */
+        Ok(nupur::string::utf8_str_trusting(self.ruby, bytes)?.as_value())
+    }
+
+    /// Note that the stack slot `slot` will hold the String of `span`: made
+    /// with its container's others, or with every one pending now if there
+    /// is no room for another.
+    fn defer(&mut self, slot: usize, (a, b): (u32, u32)) -> Result<(), Error> {
+        if self.npend == PEND {
+            self.make_pending(0)?;
+        }
+        let slot = u32::try_from(slot)
+            .map_err(|_| nupur::rb::error::internal_error("a stack slot past u32"))?;
+        if let Some(p) = self.pend.get_mut(self.npend) {
+            *p = (slot, a, b);
+            self.npend += 1;
+        }
+        Ok(())
+    }
+
+    /// How many of the pending strings are for slots from `base` on: the
+    /// last ones, as a container's slots follow its parent's.
+    fn pending_from(&self, base: usize) -> usize {
+        let mut from = self.npend;
+        while from > 0
+            && self
+                .pend
+                .get(from - 1)
+                .is_some_and(|p| p.0 as usize >= base)
+        {
+            from -= 1;
+        }
+        from
+    }
+
+    /// Make the Strings pending for stack slots from `base` on, in one
+    /// protected call, and put each in its slot.
+    #[inline(always)]
+    fn make_pending(&mut self, base: usize) -> Result<(), Error> {
+        if self.npend == 0 {
+            return Ok(());
+        }
+        self.make_pending_from(base)
+    }
+
+    #[inline(never)]
+    fn make_pending_from(&mut self, base: usize) -> Result<(), Error> {
+        let from = self.pending_from(base);
+        let n = self.npend - from;
+        if n == 0 {
+            return Ok(());
+        }
+        if n == 1 {
+            /* One String: made alone, with no tables to fill. */
+            if let Some(&(slot, a, b)) = self.pend.get(from) {
+                let v = self.make_span((a, b))?;
+                if let Some(dst) = self.stack.get_mut(slot as usize) {
+                    *dst = v;
+                }
+            }
+            self.npend = from;
+            return Ok(());
+        }
+        let s = self.s;
+        let mut texts: [&[u8]; PEND] = [&[]; PEND];
+        for (t, &(_, a, b)) in texts
+            .iter_mut()
+            .zip(self.pend.get(from..self.npend).unwrap_or_default())
+        {
+            *t = span_bytes(s, a, b);
+        }
+        /* On this frame, where the GC sees them, until each is in its slot. */
+        let mut made = [self.ruby.qnil(); PEND];
+        nupur::string::utf8_strs_trusting(
+            self.ruby,
+            texts.get(..n).unwrap_or_default(),
+            made.get_mut(..n).unwrap_or_default(),
+        )?;
+        for (&(slot, _, _), &v) in self
+            .pend
+            .get(from..self.npend)
+            .unwrap_or_default()
+            .iter()
+            .zip(&made)
+        {
+            if let Some(dst) = self.stack.get_mut(slot as usize) {
+                *dst = v;
+            }
+        }
+        self.npend = from;
+        Ok(())
+    }
+
+    /// Forget the strings pending for stack slots from `base` on: the
+    /// container they were for is read again.
+    fn drop_pending(&mut self, base: usize) {
+        self.npend = self.pending_from(base);
+    }
+
     /// The decoded string as a key: a Symbol under `symbolize_names`, else a
     /// frozen, deduplicated String (Ruby freezes a String key anyway). A key
     /// with no escape is looked up in `keys` first, as the json gem keeps a
@@ -830,6 +980,15 @@ const BATCH: usize = 32;
 /// The value stack's size: BATCH-sized runs for 32 levels of nesting
 /// before a level falls back to one call per element.
 const VSTACK: usize = 2048;
+
+/// The most strings left to be made at once ([`Parser::make_pending`]).
+const PEND: usize = 32;
+
+/// The input's bytes between offsets `a` and `b`.
+#[inline]
+fn span_bytes(s: &[u8], a: u32, b: u32) -> &[u8] {
+    s.get(a as usize..b as usize).unwrap_or_default()
+}
 
 /// Why an object was not read: an error, or a duplicate key found in a
 /// batch, whose name a second, pair-by-pair read finds.
