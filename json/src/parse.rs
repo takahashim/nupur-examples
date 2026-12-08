@@ -47,6 +47,9 @@ impl Default for Options {
 /// in the json gem); the native stack is asked at every level too.
 const HARD_DEPTH: u64 = 100_000;
 
+#[path = "fast.rs"]
+mod fast;
+
 pub struct Parser<'a> {
     ruby: &'a Ruby,
     opts: &'a Options,
@@ -90,7 +93,21 @@ impl<'a> Parser<'a> {
     }
 
     /// The one value the whole text holds.
+    ///
+    /// Read first as a program for a machine ([`fast`]), which builds the
+    /// values a buffer of steps at a time; what it cannot say - a duplicate
+    /// key to name, a nesting deeper than its stack - is read again from
+    /// the start, value by value.
     pub fn document(&mut self) -> Result<Value, Error> {
+        match self.fast_document() {
+            Ok(v) => return Ok(v),
+            Err(fast::Back::Failed(e)) => return Err(e),
+            Err(fast::Back::Again) => {
+                self.pos = 0;
+                self.top = 0;
+                self.npend = 0;
+            }
+        }
         self.skip_ws()?;
         if self.pos >= self.s.len() {
             return Err(self.error_here("unexpected end of input"));
