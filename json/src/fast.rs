@@ -153,6 +153,21 @@ impl<'a, const V: usize> Parser<'a, V> {
             Some(b't') => (b"true", ruby.qtrue()),
             Some(b'f') => (b"false", ruby.qfalse()),
             Some(b'-' | b'0'..=b'9') => {
+                /* A plain number, read with no frame and made here - a
+                 * Fixnum or a flonum is its bits; any other, and one that
+                 * needs a call to make, by the general reader. */
+                let (end, bits) = plain_number(self.s, self.pos);
+                if end != 0 {
+                    let made = if end & FLOAT != 0 {
+                        nupur::build::float(ruby, f64::from_bits(bits)).map(|f| f.as_value())
+                    } else {
+                        nupur::build::int(ruby, bits.cast_signed()).map(|n| n.as_value())
+                    };
+                    if let Ok(v) = made {
+                        self.pos = end & !FLOAT;
+                        return e.value(v);
+                    }
+                }
                 let v = self.number()?;
                 return e.value(v);
             }

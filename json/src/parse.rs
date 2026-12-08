@@ -1073,6 +1073,49 @@ fn skip_blank(s: &[u8], mut i: usize) -> usize {
     }
 }
 
+/// Set in [`plain_number`]'s end when the number is a Float.
+const FLOAT: usize = 1 << (usize::BITS - 1);
+
+/// The number of `s` at `pos`, when it is a plain one - an Integer of at
+/// most 18 digits, or a Float of at most 18 in all with no exponent,
+/// neither with a needless leading zero: where it ends, with [`FLOAT`] set
+/// for a Float, and its value - an `i64`'s bits, or an `f64`'s. `(0, 0)`
+/// for any other number, which [`Parser::number`] reads, or refuses.
+///
+/// Most numbers of a document are plain, and this reads one in registers
+/// and answers in two, failing nothing, where the general reader keeps a
+/// frame with room for an error. Its Float is the general reader's: the
+/// same digits, the same exponent, the same conversion.
+#[inline(never)]
+fn plain_number(s: &[u8], pos: usize) -> (usize, u64) {
+    let negative = s.get(pos) == Some(&b'-');
+    let first = pos + usize::from(negative);
+    let (mut i, mut mantissa) = (first, 0u64);
+    let whole = scan_digits(s, &mut i, &mut mantissa);
+    if whole == 0 || whole > 18 || (whole > 1 && s.get(first) == Some(&b'0')) {
+        return (0, 0);
+    }
+    match s.get(i) {
+        Some(b'.') => {
+            i += 1;
+            let frac = scan_digits(s, &mut i, &mut mantissa);
+            if frac == 0 || whole + frac > 18 || matches!(s.get(i), Some(b'e' | b'E')) {
+                return (0, 0);
+            }
+            /* At most 18 digits, so the mantissa is exact and `frac` small. */
+            let exponent = -i64::try_from(frac).unwrap_or(0);
+            let d = crate::eisel_lemire::s2d(exponent, mantissa, negative);
+            (i | FLOAT, d.to_bits())
+        }
+        Some(b'e' | b'E') => (0, 0),
+        _ => {
+            /* Below 10^18, so an `i64` holds it and its negation. */
+            let v = i64::try_from(mantissa).unwrap_or(0);
+            (i, (if negative { -v } else { v }).cast_unsigned())
+        }
+    }
+}
+
 /// The run of digits of `s` at `*i`, added to `acc` (wrapping, as the json
 /// gem's: a run too long for it is read again from its text), `*i` left
 /// past it: how many there were.
