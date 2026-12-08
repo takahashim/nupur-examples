@@ -47,9 +47,22 @@ fn pack(b: &[u8]) -> Option<[u8; 32]> {
 /// no call.
 #[inline(always)]
 pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
-    if out.capacity() - out.len() >= 32 {
-        if let Some(buf) = pack(b) {
-            if crate::bytes::put_block(out, &buf, b.len()) {
+    let n = b.len();
+    if n <= 32 && out.capacity() - out.len() >= 32 {
+        /* From 8 bytes on, its first block and its last, which may
+         * overlap, each stored straight from `b`; a shorter one is packed
+         * first. */
+        if let (Some(head), Some(tail)) = (b.first_chunk::<16>(), b.last_chunk::<16>()) {
+            if crate::bytes::put_block(out, head, n - 16) && crate::bytes::put_block(out, tail, 16)
+            {
+                return Ok(());
+            }
+        } else if let (Some(head), Some(tail)) = (b.first_chunk::<8>(), b.last_chunk::<8>()) {
+            if crate::bytes::put_block(out, head, n - 8) && crate::bytes::put_block(out, tail, 8) {
+                return Ok(());
+            }
+        } else if let Some(buf) = pack(b) {
+            if crate::bytes::put_block(out, &buf, n) {
                 return Ok(());
             }
         }
