@@ -255,7 +255,7 @@ impl<'a, const V: usize> Parser<'a, V> {
             let t = self.string()?;
             let found = match t {
                 Text::Input(a, b) => self.keys.get(self.s, a, b),
-                Text::Scratch => Found::Miss,
+                Text::Scratch => Found::Miss(NO_SET),
             };
             /* A key seen first is made by the machine, with the rest of the
              * run, not by a protected call of its own: most of a document's
@@ -263,8 +263,8 @@ impl<'a, const V: usize> Parser<'a, V> {
              * again, it is made here and kept. */
             let op = match (t, found) {
                 (_, Found::Key(k)) => Op::Value(k.value()),
-                (Text::Input(a, b), Found::Miss) => {
-                    self.keys.put(self.s, a, b, None);
+                (Text::Input(a, b), Found::Miss(i)) => {
+                    self.keys.put(i, a, b, None);
                     let s: &'a [u8] = self.s;
                     let bytes = s.get(a..b).unwrap_or_default();
                     if self.opts.symbolize_names {

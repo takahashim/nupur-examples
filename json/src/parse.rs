@@ -869,7 +869,7 @@ impl<'a, const V: usize> Parser<'a, V> {
     fn make_key(&mut self, t: Text) -> Result<Key, Error> {
         let found = match t {
             Text::Input(a, b) => self.keys.get(self.s, a, b),
-            Text::Scratch => Found::Miss,
+            Text::Scratch => Found::Miss(NO_SET),
         };
         self.make_key_found(t, found)
     }
@@ -892,7 +892,8 @@ impl<'a, const V: usize> Parser<'a, V> {
         if let Text::Input(a, b) = t {
             match found {
                 Found::Seen(i) => self.keys.fill(i, key),
-                _ => self.keys.put(self.s, a, b, Some(key)),
+                Found::Miss(i) => self.keys.put(i, a, b, Some(key)),
+                Found::Key(_) => {}
             }
         }
         Ok(key)
@@ -1257,39 +1258,46 @@ impl KeyCache {
         usize::try_from(h >> (64 - SET_BITS)).unwrap_or(0) * 2
     }
 
-    /// The key at entry `i`, if it is the key at `a..b` of the input `s`.
+    /// The key at entry `i`, if it is the key of `n` bytes at `a` of the
+    /// input `s`.
     #[inline(always)]
-    fn holds(&self, i: usize, s: &[u8], a: usize, b: usize) -> Option<Option<Key>> {
+    fn holds(&self, i: usize, s: &[u8], a: usize, n: usize) -> Option<Option<Key>> {
         let (ca, cb, k) = self.entries.get(i)?;
         let (Ok(ca), Ok(cb)) = (usize::try_from(ca), usize::try_from(cb)) else {
             return None;
         };
-        (cb - ca == b - a && same_bytes(s, ca, a, b - a)).then_some(k)
+        (cb - ca == n && same_bytes(s, ca, a, n)).then_some(k)
     }
 
-    #[inline]
+    /// What the cache holds of the key at `a..b` of the input `s`. The
+    /// set's first entry - the key used last, most often this one - is
+    /// looked at here, in the caller; its second out of line.
+    #[inline(always)]
     fn get(&mut self, s: &[u8], a: usize, b: usize) -> Found {
-        let Some(bytes) = s.get(a..b) else {
-            return Found::Miss;
-        };
-        if bytes.is_empty() || bytes.len() > MAX_KEY {
-            return Found::Miss;
+        let n = b.wrapping_sub(a);
+        if n == 0 || n > MAX_KEY || b > s.len() {
+            return Found::Miss(NO_SET);
         }
         let i = Self::set(s, a, b);
-        let k = match self.holds(i, s, a, b) {
-            Some(k) => k,
-            None => match self.holds(i + 1, s, a, b) {
-                Some(k) => {
-                    /* Used last now: first in its set. */
-                    self.entries.swap(i, i + 1);
-                    k
+        match self.holds(i, s, a, n) {
+            Some(Some(k)) => Found::Key(k),
+            Some(None) => Found::Seen(i),
+            None => self.get_second(i, s, a, n),
+        }
+    }
+
+    #[inline(never)]
+    fn get_second(&mut self, i: usize, s: &[u8], a: usize, n: usize) -> Found {
+        match self.holds(i + 1, s, a, n) {
+            Some(k) => {
+                /* Used last now: first in its set. */
+                self.entries.swap(i, i + 1);
+                match k {
+                    Some(k) => Found::Key(k),
+                    None => Found::Seen(i),
                 }
-                None => return Found::Miss,
-            },
-        };
-        match k {
-            Some(k) => Found::Key(k),
-            None => Found::Seen(i),
+            }
+            None => Found::Miss(i),
         }
     }
 
@@ -1301,47 +1309,50 @@ impl KeyCache {
         }
     }
 
+    /// Keep the key at `a..b` of the input, first in the set `i` that
+    /// [`get`](Self::get) missed it in ([`NO_SET`]: a key not kept).
     #[inline]
-    fn put(&mut self, s: &[u8], a: usize, b: usize, key: Option<Key>) {
-        let Some(bytes) = s.get(a..b) else { return };
-        if bytes.is_empty() || bytes.len() > MAX_KEY {
+    fn put(&mut self, i: usize, a: usize, b: usize, key: Option<Key>) {
+        if i == NO_SET {
             return;
         }
         let (Ok(ca), Ok(cb)) = (u32::try_from(a), u32::try_from(b)) else {
             return;
         };
-        let i = Self::set(s, a, b);
         /* The set's first entry moves second, its second is dropped. */
         self.entries.swap(i, i + 1);
         self.entries.set(i, (ca, cb, key));
     }
 }
 
-/// Whether the `n` bytes of `s` at `x` and at `y` are the same: a key's
-/// length at most 16 compared as two words each, where `memcmp` was a
-/// call a key; longer, or too near the input's end to load whole words,
-/// compared as slices.
-#[inline]
+/// The set of a key the cache does not keep: empty, or past `MAX_KEY`.
+const NO_SET: usize = usize::MAX;
+
+/// Whether the `n` bytes of `s` at `x` and at `y` are the same: compared a
+/// word at a time, the last word the one that ends at the key's end -
+/// `memcmp` was a call a key. A key shorter than a word is one masked
+/// word, or a slice where the input ends within it.
+#[inline(always)]
 fn same_bytes(s: &[u8], x: usize, y: usize, n: usize) -> bool {
     let word = |at: usize| -> Option<u64> {
         let c: [u8; 8] = s.get(at..at + 8)?.try_into().ok()?;
         Some(u64::from_le_bytes(c))
     };
-    if n <= 16 {
-        if let (Some(x0), Some(x1), Some(y0), Some(y1)) =
-            (word(x), word(x + 8), word(y), word(y + 8))
-        {
-            /* The bytes past `n` are masked away. */
-            let (m0, m1) = match n {
-                0..=7 => ((1u64 << (8 * n)) - 1, 0),
-                8 => (u64::MAX, 0),
-                9..=15 => (u64::MAX, (1u64 << (8 * (n - 8))) - 1),
-                _ => (u64::MAX, u64::MAX),
-            };
-            return (x0 ^ y0) & m0 == 0 && (x1 ^ y1) & m1 == 0;
+    if n >= 8 {
+        let mut k = 0;
+        while k + 8 < n {
+            if word(x + k) != word(y + k) {
+                return false;
+            }
+            k += 8;
         }
+        let (p, q) = (word(x + n - 8), word(y + n - 8));
+        return p.is_some() && p == q;
     }
-    s.get(x..x + n) == s.get(y..y + n)
+    match (word(x), word(y)) {
+        (Some(p), Some(q)) => (p ^ q) & ((1u64 << (8 * n)) - 1) == 0,
+        _ => s.get(x..x + n) == s.get(y..y + n),
+    }
 }
 
 /// What the key cache holds of a key.
@@ -1351,7 +1362,8 @@ enum Found {
     Key(Key),
     /// That it was seen, at this entry, and not made here.
     Seen(usize),
-    Miss,
+    /// Nothing: it would go in this set ([`NO_SET`] when it is not kept).
+    Miss(usize),
 }
 
 #[derive(Clone, Copy)]
