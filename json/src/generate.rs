@@ -75,35 +75,33 @@ pub struct Generator<'a> {
     keys: KeyCache,
 }
 
-/// The keys one `generate` has written, each kept with its text as written
-/// (quoted and escaped, in `text`): a document repeats its keys, and a hit
-/// is one copy. Keyed by the key's identity - a frozen String or a Symbol
-/// never changes, so the same object writes the same text - and only a
-/// frozen plain String or a Symbol is kept, never one whose `to_s` is
-/// called. The keys are held here, in the generator, which is a
-/// local of the call: on the stack, where the GC's scan sees and pins them,
-/// so none is freed or moved and its identity taken by another meanwhile.
-/// Two ways a set, the one used last first, as the parser's cache.
+/// The keys one `generate` has written, each with where its text is in the
+/// output (quoted and escaped, as written): a document repeats its keys,
+/// and a hit is a copy of that text, the output's own. Keyed by the key's
+/// identity - a frozen String or a Symbol never changes, so the same
+/// object writes the same text - and only a frozen plain String or a Symbol
+/// is kept, never one whose `to_s` is called. The keys are held here, in
+/// the generator, which is a local of the call: on the stack, where the
+/// GC's scan sees and pins them, so none is freed or moved and its identity
+/// taken by another meanwhile. Two ways a set, the one used last first, as
+/// the parser's cache.
 struct KeyCache {
     keys: [Option<Value>; KEY_SLOTS],
-    /// Where each key's text is in `text`, its length, and whether it is a
-    /// Symbol (for `KeyKinds`).
+    /// Where each key's text is in the output, its length, and whether it
+    /// is a Symbol (for `KeyKinds`).
     spans: [(u32, u32, bool); KEY_SLOTS],
-    text: Vec<u8>,
 }
 
 const KEY_SET_BITS: u32 = 7;
 const KEY_SLOTS: usize = 2 << KEY_SET_BITS;
-/// The longest key text kept, and the most text kept in all.
+/// The longest key text kept.
 const KEY_MAX: usize = 64;
-const KEY_TEXT_MAX: usize = 16 << 10;
 
 impl KeyCache {
     fn new() -> KeyCache {
         KeyCache {
             keys: [None; KEY_SLOTS],
             spans: [(0, 0, false); KEY_SLOTS],
-            text: Vec::new(),
         }
     }
 
@@ -112,9 +110,10 @@ impl KeyCache {
         usize::try_from(k.identity_hash() >> (64 - KEY_SET_BITS)).unwrap_or(0) * 2
     }
 
-    /// The text written for `k`, and whether it is a Symbol.
+    /// Where the text written for `k` is in the output, its length, and
+    /// whether it is a Symbol.
     #[inline]
-    fn get(&mut self, k: Value) -> Option<(&[u8], bool)> {
+    fn get(&mut self, k: Value) -> Option<(usize, usize, bool)> {
         let i = Self::set(k);
         let way = if self.keys.get(i).copied().flatten().is_some_and(|c| c.is(k)) {
             i
@@ -132,25 +131,18 @@ impl KeyCache {
             return None;
         };
         let &(at, len, sym) = self.spans.get(way)?;
-        let text = self
-            .text
-            .get(at as usize..(at as usize).checked_add(len as usize)?)?;
-        Some((text, sym))
+        Some((usize::try_from(at).ok()?, usize::try_from(len).ok()?, sym))
     }
 
-    /// Keep `written`, the text just written for `k`.
-    fn put(&mut self, k: Value, written: &[u8], sym: bool) {
-        if written.len() > KEY_MAX || self.text.len() + written.len() > KEY_TEXT_MAX {
+    /// Keep where the text just written for `k` is.
+    #[inline]
+    fn put(&mut self, k: Value, at: usize, len: usize, sym: bool) {
+        if len > KEY_MAX {
             return;
         }
-        let (Ok(at), Ok(len)) = (u32::try_from(self.text.len()), u32::try_from(written.len()))
-        else {
+        let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(len)) else {
             return;
         };
-        if self.text.try_reserve(written.len()).is_err() {
-            return;
-        }
-        self.text.extend_from_slice(written);
         let i = Self::set(k);
         self.keys.swap(i, i + 1);
         self.spans.swap(i, i + 1);
@@ -666,9 +658,11 @@ impl<'a> Generator<'a> {
             let key = self.key(k, kinds)?;
             return self.string(key);
         }
-        if let Some((text, sym)) = self.keys.get(k) {
-            kinds.note(sym);
-            return escape::append(&mut self.out, text).map_err(|()| no_memory());
+        if let Some((at, len, sym)) = self.keys.get(k) {
+            if escape::append_within(&mut self.out, at, len).map_err(|()| no_memory())? {
+                kinds.note(sym);
+                return Ok(());
+            }
         }
         let ruby = self.ruby;
         /* A frozen String only: a Hash compared by identity keeps its
@@ -679,9 +673,7 @@ impl<'a> Generator<'a> {
         let start = self.out.len();
         self.string(key)?;
         if plain || sym {
-            if let Some(written) = self.out.get(start..) {
-                self.keys.put(k, written, sym);
-            }
+            self.keys.put(k, start, self.out.len() - start, sym);
         }
         Ok(())
     }

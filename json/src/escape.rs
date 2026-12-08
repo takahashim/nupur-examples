@@ -16,21 +16,16 @@ pub struct Mode {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// `b` appended to `out`, its room reserved fallibly. Up to 32 bytes, with
-/// that much room already, go in by fixed-size copies - two loads that may
-/// overlap, one 32-byte store, cut back to `b`'s length -
-/// rather than a call to `memmove`: the keys and values of a document are
-/// mostly short, and a call per one is much of their cost.
+/// `b` in a 32-byte buffer, when it fits: two fixed-size loads that may
+/// overlap, rather than a copy of `b`'s length - which is a call to
+/// `memmove`, and the keys and values of a document are mostly short.
 #[inline(always)]
-pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
+fn pack(b: &[u8]) -> Option<[u8; 32]> {
     let n = b.len();
-    if n > 32 || out.capacity() - out.len() < 32 {
-        out.try_reserve(n).map_err(|_| ())?;
-        out.extend_from_slice(b);
-        return Ok(());
-    }
     let mut buf = [0u8; 32];
-    if n >= 16 {
+    if n > 32 {
+        return None;
+    } else if n >= 16 {
         buf[..16].copy_from_slice(&b[..16]);
         buf[n - 16..n].copy_from_slice(&b[n - 16..]);
     } else if n >= 8 {
@@ -44,11 +39,49 @@ pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
         buf[n / 2] = b[n / 2];
         buf[n - 1] = b[n - 1];
     }
+    Some(buf)
+}
+
+/// `n` bytes of `buf` appended to `out`, which has room for all 32: one
+/// fixed-size store, cut back - no reallocation.
+#[inline(always)]
+fn put_packed(out: &mut Vec<u8>, buf: &[u8; 32], n: usize) {
     let at = out.len();
-    /* Within the room checked above: no reallocation. */
-    out.extend_from_slice(&buf);
+    out.extend_from_slice(buf);
     out.truncate(at + n);
+}
+
+/// `b` appended to `out`, its room reserved fallibly: up to 32 bytes, with
+/// that much room already, without a call ([`pack`]).
+#[inline(always)]
+pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
+    if out.capacity() - out.len() >= 32 {
+        if let Some(buf) = pack(b) {
+            put_packed(out, &buf, b.len());
+            return Ok(());
+        }
+    }
+    out.try_reserve(b.len()).map_err(|_| ())?;
+    out.extend_from_slice(b);
     Ok(())
+}
+
+/// `out[from..from + n]` appended to `out` again, as [`append`] appends:
+/// `false`, nothing appended, when `out` does not hold those bytes.
+#[inline(always)]
+pub fn append_within(out: &mut Vec<u8>, from: usize, n: usize) -> Result<bool, ()> {
+    let Some(end) = from.checked_add(n).filter(|&e| e <= out.len()) else {
+        return Ok(false);
+    };
+    if out.capacity() - out.len() >= 32 {
+        if let Some(buf) = out.get(from..end).and_then(pack) {
+            put_packed(out, &buf, n);
+            return Ok(true);
+        }
+    }
+    out.try_reserve(n).map_err(|_| ())?;
+    out.extend_from_within(from..end);
+    Ok(true)
 }
 
 fn push_u(out: &mut Vec<u8>, unit: u32) {
