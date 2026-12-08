@@ -810,7 +810,8 @@ pub(crate) fn skip(tape: &Tape, i: usize) -> usize {
     }
 }
 
-const SLOTS: usize = 256;
+const SET_BITS: u32 = 7;
+const SLOTS: usize = 2 << SET_BITS;
 const VSTACK: usize = 4096;
 
 /// Stage two: Ruby values from the tape. Values gather on a stack on this
@@ -844,14 +845,24 @@ impl<'a> Build<'a> {
         for &b in bytes {
             h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
         }
-        let slot = (h as usize) % SLOTS;
-        let cached = self.key_entries[slot];
-        if !matches!(cached, Entry::Null) && self.tape.text(&cached) == bytes {
-            return Ok(self.key_vals[slot]);
+        /* Two-way, the one used last first, as the parser's key cache. */
+        let set = h.wrapping_mul(0x9e37_79b1) >> (32 - SET_BITS);
+        let i = usize::try_from(set).unwrap_or(0) * 2;
+        for way in [i, i + 1] {
+            let cached = self.key_entries[way];
+            if !matches!(cached, Entry::Null) && self.tape.text(&cached) == bytes {
+                if way != i {
+                    self.key_entries.swap(i, way);
+                    self.key_vals.swap(i, way);
+                }
+                return Ok(self.key_vals[i]);
+            }
         }
         let v = nupur::string::interned_utf8_trusting(self.ruby, bytes)?.as_value();
-        self.key_entries[slot] = e;
-        self.key_vals[slot] = v;
+        self.key_entries.swap(i, i + 1);
+        self.key_vals.swap(i, i + 1);
+        self.key_entries[i] = e;
+        self.key_vals[i] = v;
         Ok(v)
     }
 

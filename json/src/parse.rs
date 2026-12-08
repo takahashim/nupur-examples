@@ -74,7 +74,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             stack_low: nupur::stack::stack_probe(ruby),
             scratch: Vec::new(),
-            keys: KeyCache::new(ruby),
+            keys: KeyCache::new(),
             stack: [ruby.qnil(); VSTACK],
             top: 0,
         }
@@ -891,57 +891,73 @@ enum Text {
     Scratch,
 }
 
-/// The keys of one parse, by their bytes in the input: a direct-mapped
-/// table of `SLOTS` entries, each the offsets of a key's bytes and the
-/// String or Symbol made for it. It lives in the parser, on the stack of
-/// the `parse` call, where the GC sees the values; a key past
-/// `MAX_KEY` bytes is not kept.
+/// The keys of one parse, by their bytes in the input: a two-way
+/// set-associative table of `SLOTS` entries, each the offsets of a key's
+/// bytes and the String or Symbol made for it. A set holds its last two
+/// keys, the one used last first, so two keys of a document that fall in
+/// one set do not push each other out in turn (one slot each, they missed
+/// a fifth of twitter.json's keys). It lives in the parser, on the stack of
+/// the `parse` call, where the GC sees the values; a key past `MAX_KEY`
+/// bytes is not kept.
 struct KeyCache {
     spans: [(u32, u32); SLOTS],
-    keys: [Value; SLOTS],
+    keys: [Option<Key>; SLOTS],
 }
 
-const SLOTS: usize = 256;
+const SET_BITS: u32 = 7;
+const SLOTS: usize = 2 << SET_BITS;
 const MAX_KEY: usize = 48;
 
 impl KeyCache {
-    fn new(ruby: &Ruby) -> KeyCache {
+    fn new() -> KeyCache {
         KeyCache {
             spans: [(0, 0); SLOTS],
-            keys: [ruby.qnil(); SLOTS],
+            keys: [None; SLOTS],
         }
     }
 
+    /// The first slot of the set `bytes` falls in: FNV-1a, its top bits
+    /// taken after a multiply, which spreads keys that differ in their last
+    /// byte alone.
     #[inline]
-    fn slot(bytes: &[u8]) -> usize {
-        /* FNV-1a, folded to the table. */
+    fn set(bytes: &[u8]) -> usize {
         let mut h: u32 = 0x811c_9dc5;
         for &b in bytes {
             h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
         }
-        usize::try_from(h).unwrap_or(0) % SLOTS
+        let set = h.wrapping_mul(0x9e37_79b1) >> (32 - SET_BITS);
+        usize::try_from(set).unwrap_or(0) * 2
+    }
+
+    /// Whether the entry `i` is the key `bytes` of the input `s`.
+    #[inline]
+    fn holds(&self, i: usize, s: &[u8], bytes: &[u8]) -> bool {
+        let Some(&(ca, cb)) = self.spans.get(i) else {
+            return false;
+        };
+        let (Ok(ca), Ok(cb)) = (usize::try_from(ca), usize::try_from(cb)) else {
+            return false;
+        };
+        cb - ca == bytes.len() && s.get(ca..cb) == Some(bytes)
     }
 
     #[inline]
-    fn get(&self, s: &[u8], a: usize, b: usize) -> Option<Key> {
+    fn get(&mut self, s: &[u8], a: usize, b: usize) -> Option<Key> {
         let bytes = s.get(a..b)?;
-        if bytes.len() > MAX_KEY {
+        if bytes.is_empty() || bytes.len() > MAX_KEY {
             return None;
         }
-        let i = Self::slot(bytes);
-        let (ca, cb) = self.spans[i];
-        if cb == 0 {
-            return None;
+        let i = Self::set(bytes);
+        if self.holds(i, s, bytes) {
+            return *self.keys.get(i)?;
         }
-        let cached = s.get(usize::try_from(ca).ok()?..usize::try_from(cb).ok()?)?;
-        if cached != bytes {
-            return None;
+        if self.holds(i + 1, s, bytes) {
+            /* Used last now: first in its set. */
+            self.spans.swap(i, i + 1);
+            self.keys.swap(i, i + 1);
+            return *self.keys.get(i)?;
         }
-        let v = self.keys[i];
-        Some(match nupur::rb::Symbol::from_value(v) {
-            Some(sym) => Key::Sym(sym),
-            None => Key::Str(nupur::rb::RString::from_value(v)?),
-        })
+        None
     }
 
     #[inline]
@@ -953,9 +969,14 @@ impl KeyCache {
         let (Ok(ca), Ok(cb)) = (u32::try_from(a), u32::try_from(b)) else {
             return;
         };
-        let i = Self::slot(bytes);
-        self.spans[i] = (ca, cb);
-        self.keys[i] = key.value();
+        let i = Self::set(bytes);
+        /* The set's first entry moves second, its second is dropped. */
+        self.spans.swap(i, i + 1);
+        self.keys.swap(i, i + 1);
+        if let (Some(span), Some(k)) = (self.spans.get_mut(i), self.keys.get_mut(i)) {
+            *span = (ca, cb);
+            *k = Some(key);
+        }
     }
 }
 
