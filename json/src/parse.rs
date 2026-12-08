@@ -402,11 +402,11 @@ impl<'a> Parser<'a> {
         let ruby = self.ruby;
         let object_start = self.pos;
         self.pos += 1; // '{'
-        let mut h = nupur::build::HashFill::new(ruby)?;
+        let mut h = nupur::build::HashFill::new(ruby);
         self.skip_ws()?;
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(self.finish(h.finish(ruby)?.as_value())?);
+            return Ok(self.finish(h.finish()?.as_value())?);
         }
         self.check_depth(depth)?;
         let base = self.top;
@@ -475,10 +475,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if self.top > base {
-            self.flush_object(&mut h, base, expected)?;
+        /* The last batch goes in as the Hash is shown: one protected call. */
+        let pairs = self.stack.get(base..self.top).unwrap_or_default();
+        let made = h.finish_with(pairs)?;
+        self.top = base;
+        if !self.opts.allow_duplicate_key && made.len() != expected {
+            return Err(Dup);
         }
-        Ok(self.finish(h.finish(ruby)?.as_value())?)
+        Ok(self.finish(made.as_value())?)
     }
 
     /// The pairs on the value stack from `base` into `h`, which then holds
@@ -486,7 +490,7 @@ impl<'a> Parser<'a> {
     /// `allow_duplicate_key`. The stack is popped back to `base`.
     fn flush_object(
         &mut self,
-        h: &mut nupur::build::HashFill,
+        h: &mut nupur::build::HashFill<'_>,
         base: usize,
         expected: usize,
     ) -> Result<(), ObjectError> {

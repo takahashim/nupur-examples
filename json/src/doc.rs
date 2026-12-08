@@ -921,7 +921,7 @@ impl<'a> Build<'a> {
     }
 
     fn object(&mut self, mut i: usize, len: usize) -> Result<Value, Error> {
-        let mut h = nupur::build::HashFill::new(self.ruby)?;
+        let mut h = nupur::build::HashFill::new(self.ruby);
         let base = self.top;
         for _ in 0..len {
             let Some(&ke @ (Entry::Str { .. } | Entry::Esc { .. })) = self.tape.entries().get(i)
@@ -944,11 +944,17 @@ impl<'a> Build<'a> {
                 h.aset(k, v)?;
             }
         }
-        self.flush_object(&mut h, base)?;
-        Ok(h.finish(self.ruby)?.as_value())
+        let pairs = self.stack.get(base..self.top).unwrap_or_default();
+        let made = h.finish_with(pairs)?;
+        self.top = base;
+        Ok(made.as_value())
     }
 
-    fn flush_object(&mut self, h: &mut nupur::build::HashFill, base: usize) -> Result<(), Error> {
+    fn flush_object(
+        &mut self,
+        h: &mut nupur::build::HashFill<'_>,
+        base: usize,
+    ) -> Result<(), Error> {
         let pairs = self.stack.get(base..self.top).unwrap_or_default();
         if !pairs.is_empty() {
             h.insert_pairs(pairs)?;
