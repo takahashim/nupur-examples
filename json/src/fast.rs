@@ -35,20 +35,26 @@ impl From<Error> for Back {
     }
 }
 
-pub(super) struct Emit<'s, 'r> {
-    m: Machine<'r, MSTACK>,
-    ops: [Op<'s>; OPS],
+/// The program being written and the machine it runs on, both the
+/// caller's locals, lent: made where they live, so neither is built
+/// elsewhere and copied in - 14KB a document.
+pub(super) struct Emit<'s, 'r, 'm> {
+    m: &'m mut Machine<'r, MSTACK>,
+    ops: &'m mut [Op<'s>; OPS],
     n: usize,
     /// The machine's stack height once every op so far has run.
     height: usize,
     nopen: usize,
 }
 
-impl<'s, 'r> Emit<'s, 'r> {
-    pub(super) fn new(ruby: &'r Ruby) -> Emit<'s, 'r> {
+impl<'s, 'r, 'm> Emit<'s, 'r, 'm> {
+    pub(super) fn new(
+        m: &'m mut Machine<'r, MSTACK>,
+        ops: &'m mut [Op<'s>; OPS],
+    ) -> Emit<'s, 'r, 'm> {
         Emit {
-            m: Machine::new(ruby),
-            ops: [Op::HashClose; OPS],
+            m,
+            ops,
             n: 0,
             height: 0,
             nopen: 0,
@@ -85,16 +91,18 @@ impl<'s, 'r> Emit<'s, 'r> {
         }
     }
 
-    pub(super) fn finish(mut self) -> Result<Value, Back> {
+    pub(super) fn finish(&mut self) -> Result<Value, Back> {
         self.run()?;
         Ok(self.m.pop()?)
     }
 }
 
-impl<'a> Parser<'a> {
+impl<'a, const V: usize> Parser<'a, V> {
     /// The one value the whole text holds, as a program.
     pub(super) fn fast_document(&mut self) -> Result<Value, Back> {
-        let mut e = Emit::new(self.ruby);
+        let mut m = Machine::new(self.ruby);
+        let mut ops = [Op::HashClose; OPS];
+        let mut e = Emit::new(&mut m, &mut ops);
         self.skip_ws()?;
         if self.pos >= self.s.len() {
             return Err(self.error_here("unexpected end of input").into());
@@ -109,7 +117,7 @@ impl<'a> Parser<'a> {
         e.finish()
     }
 
-    fn fast_value(&mut self, depth: u64, e: &mut Emit<'a, '_>) -> Result<(), Back> {
+    fn fast_value(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         match self.peek() {
             Some(b'{') => self.fast_object(depth + 1, e),
             Some(b'[') => self.fast_array(depth + 1, e),
@@ -134,7 +142,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn fast_array(&mut self, depth: u64, e: &mut Emit<'a, '_>) -> Result<(), Back> {
+    fn fast_array(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         self.pos += 1; // '['
         self.skip_ws()?;
         if self.peek() == Some(b']') {
@@ -192,7 +200,7 @@ impl<'a> Parser<'a> {
         self.fast_finish(e)
     }
 
-    fn fast_object(&mut self, depth: u64, e: &mut Emit<'a, '_>) -> Result<(), Back> {
+    fn fast_object(&mut self, depth: u64, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         let unique = !self.opts.allow_duplicate_key;
         self.pos += 1; // '{'
         self.skip_ws()?;
@@ -275,7 +283,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    fn fast_finish(&mut self, e: &mut Emit<'a, '_>) -> Result<(), Back> {
+    fn fast_finish(&mut self, e: &mut Emit<'a, '_, '_>) -> Result<(), Back> {
         if self.opts.freeze {
             e.op(Op::Freeze)?;
         }

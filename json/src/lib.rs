@@ -230,7 +230,7 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
             nupur::string::ReadError::Oom => errors::no_memory(),
             _ => errors::parser_error("source is not valid UTF-8"),
         })?;
-        return parse::Parser::new(ruby, &opts, text.as_str().as_bytes()).document();
+        return parse::DocumentParser::new(ruby, &opts, text.as_str().as_bytes()).document();
     }
     /* Read in place, with no copy, while Ruby keeps the String from
      * changing (`with_locked_bytes`). Its UTF-8 is Ruby's answer when Ruby
@@ -238,12 +238,13 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * ASCII-8BIT source, read as UTF-8 bytes as the json gem reads it, is
      * checked by std's validator. */
     let known = source.scanned_utf8()?;
-    source.with_locked_bytes(|bytes| {
+    let doc = source.with_locked_bytes(|bytes| {
         if !known && core::str::from_utf8(bytes).is_err() {
             return Err(errors::parser_error("source is not valid UTF-8"));
         }
-        parse::Parser::new(ruby, &opts, bytes).document()
-    })?
+        parse::DocumentParser::new(ruby, &opts, bytes).document()
+    })?;
+    doc
 }
 
 /* ---- Init ---- */

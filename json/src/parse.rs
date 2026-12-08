@@ -50,7 +50,7 @@ const HARD_DEPTH: u64 = 100_000;
 #[path = "fast.rs"]
 mod fast;
 
-pub struct Parser<'a> {
+pub struct Parser<'a, const V: usize> {
     ruby: &'a Ruby,
     opts: &'a Options,
     s: &'a [u8],
@@ -65,7 +65,7 @@ pub struct Parser<'a> {
     /// the stack of the `parse` call, inside the parser, where the GC's
     /// stack scan sees them. Each container's run starts where the stack
     /// stood when it began.
-    stack: [Value; VSTACK],
+    stack: [Value; V],
     top: usize,
     /// Strings with no escape whose Strings are not made yet: each the
     /// stack slot it goes in and its bytes' offsets in the input, in the
@@ -76,8 +76,12 @@ pub struct Parser<'a> {
     npend: usize,
 }
 
-impl<'a> Parser<'a> {
-    pub fn new(ruby: &'a Ruby, opts: &'a Options, s: &'a [u8]) -> Parser<'a> {
+/// A parser of a document: read by the machine ([`fast`]), which keeps no
+/// value stack of its own (`V` = 0).
+pub type DocumentParser<'a> = Parser<'a, 0>;
+
+impl<'a, const V: usize> Parser<'a, V> {
+    pub fn new(ruby: &'a Ruby, opts: &'a Options, s: &'a [u8]) -> Parser<'a, V> {
         Parser {
             ruby,
             opts,
@@ -86,7 +90,7 @@ impl<'a> Parser<'a> {
             guard: nupur::stack::StackGuard::new(ruby),
             scratch: Vec::new(),
             keys: KeyCache::new(),
-            stack: [ruby.qnil(); VSTACK],
+            stack: [ruby.qnil(); V],
             top: 0,
             pend: [(0, 0, 0); PEND],
             npend: 0,
@@ -99,16 +103,21 @@ impl<'a> Parser<'a> {
     /// values a buffer of steps at a time; what it cannot say - a duplicate
     /// key to name, a nesting deeper than its stack - is read again from
     /// the start, value by value.
+    ///
+    /// The value-by-value reader is a parser of its own, with the value
+    /// stack the machine's reader does without: made only when it is
+    /// needed, so a document the machine reads pays for neither its frame
+    /// nor its stack's filling.
     pub fn document(&mut self) -> Result<Value, Error> {
         match self.fast_document() {
-            Ok(v) => return Ok(v),
-            Err(fast::Back::Failed(e)) => return Err(e),
-            Err(fast::Back::Again) => {
-                self.pos = 0;
-                self.top = 0;
-                self.npend = 0;
-            }
+            Ok(v) => Ok(v),
+            Err(fast::Back::Failed(e)) => Err(e),
+            Err(fast::Back::Again) => read_by_values(self.ruby, self.opts, self.s),
         }
+    }
+
+    /// The one value the whole text holds, read value by value.
+    fn by_values(&mut self) -> Result<Value, Error> {
         self.skip_ws()?;
         if self.pos >= self.s.len() {
             return Err(self.error_here("unexpected end of input"));
@@ -339,7 +348,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws()?;
             let (mut v, span) = self.element(depth)?;
-            if self.top - base == BATCH || self.top == VSTACK {
+            if self.top - base == BATCH || self.top == V {
                 self.make_pending(base)?;
                 a = Some(flush_array(
                     ruby,
@@ -349,7 +358,7 @@ impl<'a> Parser<'a> {
                 self.top = base;
             }
             if let Some(span) = span {
-                if self.top < VSTACK {
+                if self.top < V {
                     self.defer(self.top, span)?;
                 } else {
                     v = self.make_span(span)?;
@@ -461,7 +470,7 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             self.skip_ws()?;
-            let on_stack = batched && self.top + 2 <= VSTACK;
+            let on_stack = batched && self.top + 2 <= V;
             let (v, span) = if on_stack {
                 self.element(depth)?
             } else {
@@ -992,6 +1001,14 @@ impl<'a> Parser<'a> {
 
 /// How many elements, or pairs, go into an Array or a Hash in one call.
 const BATCH: usize = 32;
+
+/// The text read value by value ([`Parser::document`]'s fallback), by a
+/// parser with a value stack: out of line, so its frame is on the stack
+/// only while it runs.
+#[inline(never)]
+fn read_by_values(ruby: &Ruby, opts: &Options, s: &[u8]) -> Result<Value, Error> {
+    Parser::<VSTACK>::new(ruby, opts, s).by_values()
+}
 
 /// The value stack's size: BATCH-sized runs for 32 levels of nesting
 /// before a level falls back to one call per element.
