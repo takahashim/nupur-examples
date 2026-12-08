@@ -16,6 +16,41 @@ pub struct Mode {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+/// `b` appended to `out`, its room reserved fallibly. Up to 32 bytes, with
+/// that much room already, go in by fixed-size copies - two loads that may
+/// overlap, one 32-byte store, cut back to `b`'s length -
+/// rather than a call to `memmove`: the keys and values of a document are
+/// mostly short, and a call per one is much of their cost.
+#[inline(always)]
+pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
+    let n = b.len();
+    if n > 32 || out.capacity() - out.len() < 32 {
+        out.try_reserve(n).map_err(|_| ())?;
+        out.extend_from_slice(b);
+        return Ok(());
+    }
+    let mut buf = [0u8; 32];
+    if n >= 16 {
+        buf[..16].copy_from_slice(&b[..16]);
+        buf[n - 16..n].copy_from_slice(&b[n - 16..]);
+    } else if n >= 8 {
+        buf[..8].copy_from_slice(&b[..8]);
+        buf[n - 8..n].copy_from_slice(&b[n - 8..]);
+    } else if n >= 4 {
+        buf[..4].copy_from_slice(&b[..4]);
+        buf[n - 4..n].copy_from_slice(&b[n - 4..]);
+    } else if n > 0 {
+        buf[0] = b[0];
+        buf[n / 2] = b[n / 2];
+        buf[n - 1] = b[n - 1];
+    }
+    let at = out.len();
+    /* Within the room checked above: no reallocation. */
+    out.extend_from_slice(&buf);
+    out.truncate(at + n);
+    Ok(())
+}
+
 fn push_u(out: &mut Vec<u8>, unit: u32) {
     out.extend_from_slice(b"\\u");
     for shift in [12, 8, 4, 0] {
@@ -60,7 +95,7 @@ pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
     loop {
         i = skip_plain(s, i, mode);
         let Some(&b) = s.get(i) else { break };
-        out.extend_from_slice(&s[run..i]);
+        append(out, &s[run..i])?;
         out.try_reserve(12).map_err(|_| ())?;
         let next = escape_one(s, i, mode, out);
         if next == i {
@@ -74,7 +109,7 @@ pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
         run = i;
         let _ = b;
     }
-    out.extend_from_slice(&s[run..]);
+    append(out, &s[run..])?;
     out.try_reserve(1).map_err(|_| ())?;
     out.push(b'"');
     Ok(())

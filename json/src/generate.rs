@@ -66,6 +66,9 @@ pub struct Generator<'a> {
     out: Vec<u8>,
     depth: u64,
     stack_low: fn() -> bool,
+    /// The native-stack check, asked at every container: see
+    /// [`enter`](Self::enter).
+    stack: nupur::stack::StackGuard,
     /// The tape recorded beside the text, for `Document.new`.
     rec: Option<crate::tape::Record>,
     /// Keys written so far, as written: see [`KeyCache`].
@@ -171,6 +174,7 @@ impl<'a> Generator<'a> {
             out,
             depth: opts.depth,
             stack_low: nupur::stack::stack_probe(ruby),
+            stack: nupur::stack::StackGuard::new(ruby),
             rec: None,
             keys: KeyCache::new(),
         }
@@ -215,9 +219,7 @@ impl<'a> Generator<'a> {
 
     #[inline(always)]
     fn put(&mut self, b: &[u8]) -> Result<(), Error> {
-        self.room(b.len())?;
-        self.out.extend_from_slice(b);
-        Ok(())
+        escape::append(&mut self.out, b).map_err(|()| no_memory())
     }
 
     #[inline(always)]
@@ -247,16 +249,24 @@ impl<'a> Generator<'a> {
                 self.depth + 1
             )));
         }
-        /* The native stack is asked every eighth level, inside the margin
-         * Ruby's check keeps (16 KiB), as the parser asks it. */
-        if self.depth >= HARD_DEPTH || ((self.depth + 1).is_multiple_of(8) && (self.stack_low)()) {
-            return Err(nesting_error(format_args!(
-                "nesting of {} is too deep for the native stack",
-                self.depth + 1
-            )));
+        if self.depth >= HARD_DEPTH {
+            return Err(self.too_deep_for_stack());
+        }
+        /* The guard asks Ruby only as the stack goes deeper than it has
+         * been, not at each of a document's many containers. */
+        if self.stack.low() {
+            return Err(self.too_deep_for_stack());
         }
         self.depth += 1;
         Ok(self.depth)
+    }
+
+    #[cold]
+    fn too_deep_for_stack(&self) -> Error {
+        nesting_error(format_args!(
+            "nesting of {} is too deep for the native stack",
+            self.depth + 1
+        ))
     }
 
     /// Write `v`.
@@ -658,9 +668,7 @@ impl<'a> Generator<'a> {
         }
         if let Some((text, sym)) = self.keys.get(k) {
             kinds.note(sym);
-            self.out.try_reserve(text.len()).map_err(|_| no_memory())?;
-            self.out.extend_from_slice(text);
-            return Ok(());
+            return escape::append(&mut self.out, text).map_err(|()| no_memory());
         }
         let ruby = self.ruby;
         /* A frozen String only: a Hash compared by identity keeps its

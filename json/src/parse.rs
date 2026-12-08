@@ -55,7 +55,8 @@ pub struct Parser<'a> {
     opts: &'a Options,
     s: &'a [u8],
     pos: usize,
-    stack_low: fn() -> bool,
+    /// The native-stack check, asked at every container.
+    guard: nupur::stack::StackGuard,
     /// A string's bytes, decoded; reused from one string to the next.
     scratch: Vec<u8>,
     /// The keys made so far, by their bytes in the input.
@@ -82,7 +83,7 @@ impl<'a> Parser<'a> {
             opts,
             s,
             pos: 0,
-            stack_low: nupur::stack::stack_probe(ruby),
+            guard: nupur::stack::StackGuard::new(ruby),
             scratch: Vec::new(),
             keys: KeyCache::new(),
             stack: [ruby.qnil(); VSTACK],
@@ -303,18 +304,16 @@ impl<'a> Parser<'a> {
     /// A container at `depth` (1 for the outermost) about to hold a value:
     /// past `max_nesting` it is refused - the json gem counts a container
     /// only once it holds something, so `[[]]` passes `max_nesting: 1`.
-    fn check_depth(&self, depth: u64) -> Result<(), Error> {
+    fn check_depth(&mut self, depth: u64) -> Result<(), Error> {
         let max = self.opts.max_nesting;
         if max != 0 && depth > max {
             return Err(nesting_error(format_args!(
                 "nesting of {depth} is too deep"
             )));
         }
-        /* The native stack is asked every eighth level: Ruby's check keeps
-         * a margin (16 KiB) that eight of these frames stay well inside,
-         * and asking reads thread-local state, which every container
-         * would otherwise pay for. */
-        if depth > HARD_DEPTH || (depth.is_multiple_of(8) && (self.stack_low)()) {
+        /* The guard asks Ruby only as the stack goes deeper than it has
+         * been, not at each of a document's many containers. */
+        if depth > HARD_DEPTH || self.guard.low() {
             return Err(nesting_error(format_args!(
                 "nesting of {depth} is too deep for the native stack"
             )));
