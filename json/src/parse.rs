@@ -1244,12 +1244,14 @@ const STRING_END_CONTROLS_ALLOWED: crate::bytes::ByteSet =
 /// body, or `s.len()`: sixteen bytes at a time (Nupur's `bytes::find`).
 #[inline]
 fn plain_run(s: &[u8], i: usize, controls: bool) -> usize {
-    let set = if controls {
-        &STRING_END
+    /* Each scan named with its set, so each is compiled for its bytes: a
+     * set chosen here and handed on is tested for every way a set can be,
+     * each block. */
+    if controls {
+        crate::bytes::find(s, i, &STRING_END)
     } else {
-        &STRING_END_CONTROLS_ALLOWED
-    };
-    crate::bytes::find(s, i, set)
+        crate::bytes::find(s, i, &STRING_END_CONTROLS_ALLOWED)
+    }
 }
 
 /// [`plain_run`], as a function of its own: registers in, an index out, for

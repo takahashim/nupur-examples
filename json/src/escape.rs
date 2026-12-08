@@ -102,10 +102,18 @@ const SETS: [crate::bytes::ByteSet; 4] = [
     crate::bytes::ByteSet::new(0x20, b"\"\\/\xe2", true),
 ];
 
+/// The set of the mode with neither option, the usual one: named apart,
+/// so the scan for it is compiled for its bytes - a set chosen as the scan
+/// starts is tested for every way a set can be, each block.
+const PLAIN: crate::bytes::ByteSet = SETS[0];
+
 /// The first index from `i` whose byte may need escaping, or `s.len()`:
 /// sixteen bytes at a time (Nupur's `bytes::find`).
 #[inline]
 fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
+    if !mode.script_safe && !mode.ascii_only {
+        return crate::bytes::find(s, i, &PLAIN);
+    }
     let set = &SETS[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)];
     crate::bytes::find(s, i, set)
 }
@@ -117,12 +125,12 @@ fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
 #[inline(always)]
 pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
     /* A string of at most 14 bytes with nothing to escape, the common key
-     * and value: its quotes put around it in a register, and all of it
-     * stored as one block. Inlined into the caller: the rest is a function
-     * of its own, whose frame a short string does not pay for. */
-    if s.len() <= 14 && out.capacity() - out.len() >= 16 {
-        let set = &SETS[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)];
-        if let Some(block) = crate::bytes::plain_block(s, set) {
+     * and value, in the usual mode: its quotes put around it in a register,
+     * and all of it stored as one block. Inlined into the caller: the rest
+     * is a function of its own, whose frame a short string does not pay
+     * for. */
+    if s.len() <= 14 && !mode.script_safe && !mode.ascii_only && out.capacity() - out.len() >= 16 {
+        if let Some(block) = crate::bytes::plain_block(s, &PLAIN) {
             let n = s.len();
             let close = u32::try_from(8 * (n + 1)).unwrap_or(0);
             let quoted =
