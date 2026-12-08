@@ -168,7 +168,7 @@ impl<'a, const V: usize> Parser<'a, V> {
 
     /// Skip whitespace (and comments, under `allow_comments`). Most calls
     /// find none, so that case returns here, inlined; a run is
-    /// `skip_ws_run`'s.
+    /// [`skip_blank`]'s, and a comment `skip_ws_run`'s.
     #[inline(always)]
     fn skip_ws(&mut self) -> Result<(), Error> {
         match self.s.get(self.pos) {
@@ -182,7 +182,18 @@ impl<'a, const V: usize> Parser<'a, V> {
                 self.pos += 1;
                 Ok(())
             }
-            Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') => self.skip_ws_run(),
+            /* A run of whitespace - a newline and its indentation, mostly:
+             * skipped by a function that fails nothing and keeps no frame
+             * ([`skip_blank`]). Only a comment after it needs the reader
+             * that can fail. */
+            Some(b' ' | b'\t' | b'\n' | b'\r') => {
+                self.pos = skip_blank(self.s, self.pos);
+                if self.opts.allow_comments && self.s.get(self.pos) == Some(&b'/') {
+                    return self.skip_ws_run();
+                }
+                Ok(())
+            }
+            Some(b'/') if self.opts.allow_comments => self.skip_ws_run(),
             _ => Ok(()),
         }
     }
@@ -1031,6 +1042,35 @@ const VSTACK: usize = 2048;
 
 /// The most strings left to be made at once ([`Parser::make_pending`]).
 const PEND: usize = 32;
+
+/// The first index from `i` whose byte is not JSON whitespace, or
+/// `s.len()`. After a newline, a run of spaces - indentation - is taken
+/// eight bytes at a time, as the json gem takes it: the first byte that is
+/// not a space is found in one step, from the word's trailing zero bytes
+/// once spaces are xored away.
+#[inline(never)]
+fn skip_blank(s: &[u8], mut i: usize) -> usize {
+    loop {
+        match s.get(i) {
+            Some(b'\n') => {
+                i += 1;
+                while let Some(chunk) = s.get(i..i + 8) {
+                    let mut word = [0u8; 8];
+                    word.copy_from_slice(chunk);
+                    let x = u64::from_le_bytes(word) ^ 0x2020_2020_2020_2020;
+                    if x == 0 {
+                        i += 8;
+                        continue;
+                    }
+                    i += usize::try_from(x.trailing_zeros() / 8).unwrap_or(0);
+                    break;
+                }
+            }
+            Some(b' ' | b'\t' | b'\r') => i += 1,
+            _ => return i,
+        }
+    }
+}
 
 /// The run of digits of `s` at `*i`, added to `acc` (wrapping, as the json
 /// gem's: a run too long for it is read again from its text), `*i` left
