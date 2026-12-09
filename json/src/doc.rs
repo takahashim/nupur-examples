@@ -3,24 +3,18 @@
 //! (`Document#to_ruby`) or only the ones a path reaches (`Document#dig`).
 
 use nupur::rb::{prelude::*, DataClass, Error, RArray, RbConst, Ruby, Value};
-use nupur::typed::{Birth, External, Payload, TypedType};
+use nupur::typed::{Birth, Payload, TypedType};
 
 use crate::errors::{no_memory, parser_error};
 use crate::tape::{Entry, Tape};
 
 pub struct Doc {
     pub(crate) tape: Tape,
-    external: External,
 }
 
-impl Payload for Doc {
-    fn memsize(&self) -> usize {
-        core::mem::size_of::<Self>() + self.tape.heap_size()
-    }
-    fn reported_external(&self) -> usize {
-        self.external.reported()
-    }
-}
+/* The tape's heap is reported through the object's `External`
+ * (`wrap_tape`), which its size counts. */
+impl Payload for Doc {}
 
 /// Shareable between Ractors: a document never changes after `load`, and
 /// its tape is plain data (`Sync`), so any Ractor may read it at once.
@@ -106,19 +100,8 @@ pub fn new(ruby: &Ruby, _class: Value, value: Value) -> Result<Value, Error> {
 pub(crate) fn wrap_tape(ruby: &Ruby, tape: Tape) -> Result<Value, Error> {
     let class = DOC_CLASS.defined(ruby)?;
     let heap = tape.heap_size();
-    let roots: [Value; 0] = [];
-    let made = DOC.wrap(
-        ruby,
-        Birth {
-            klass: class,
-            data: Doc {
-                tape,
-                external: External::new(),
-            },
-            roots,
-        },
-    )?;
-    made.data().external.report(ruby, heap);
+    let made = DOC.wrap::<Value>(ruby, Birth::new(class, Doc { tape }, []))?;
+    made.external().report(ruby, heap);
     Ok(made.value())
 }
 
@@ -156,14 +139,7 @@ fn node_or_value(ruby: &Ruby, doc_value: Value, tape: &Tape, i: usize) -> Result
             let class = NODE_CLASS.defined(ruby)?;
             let index = u32::try_from(i)
                 .map_err(|_| nupur::rb::error::internal_error("a tape index past u32"))?;
-            NODE.wrap(
-                ruby,
-                Birth {
-                    klass: class,
-                    data: At { index },
-                    roots: [doc_value],
-                },
-            )
+            NODE.wrap(ruby, Birth::new(class, At { index }, [doc_value]))
         }
         Some(_) => Build::new(ruby, tape).value(i).map(|(v, _)| v),
         None => Err(nupur::rb::error::internal_error(
