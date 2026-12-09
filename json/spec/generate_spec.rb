@@ -131,4 +131,29 @@ RSpec.describe "NupurJSON.generate" do
   it "answers a UTF-8 String" do
     expect(NupurJSON.generate(["é"]).encoding).to eq(Encoding::UTF_8)
   end
+
+  describe "a to_json that is handed the state" do
+    # Nested through the state, as ActiveSupport's and most models' are:
+    # the state carries the depth, so one document keeps its indentation.
+    let(:node) do
+      Class.new do
+        def initialize(kids) = @kids = kids
+        def to_json(state = nil, *) = { "kids" => @kids }.to_json(state)
+      end
+    end
+
+    it "keeps each node's own depth over one shared state" do
+      tree = [node.new([node.new([]), node.new([node.new([])])]), node.new([])]
+      opts = { indent: "  ", space: " ", object_nl: "\n", array_nl: "\n" }
+      expect(NupurJSON.generate(tree, **opts)).to eq(JSON.generate(tree, **opts))
+      expect(NupurJSON.generate(tree)).to eq(JSON.generate(tree))
+    end
+
+    it "gives a to_json the depth even when an earlier one left the state's depth changed" do
+      left = Class.new { def to_json(state = nil, *) = (state.depth = 7; "1") }
+      keeps = Class.new { def to_json(state = nil, *) = state.depth.to_s }
+      doc = [left.new, [keeps.new], keeps.new]
+      expect(NupurJSON.generate(doc)).to eq(JSON.generate(doc))
+    end
+  end
 end

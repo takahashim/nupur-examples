@@ -75,6 +75,10 @@ pub struct Generator<'a> {
     /// made where it lives: 2KB, which a generator built by value would
     /// copy at each call.
     keys: &'a mut KeyCache,
+    /// The state handed to `to_json`, made at the first call and kept for
+    /// the rest of the generate - the json gem hands one state on, too - on
+    /// the stack with the generator, where the GC's scan sees it.
+    state: Option<Value>,
 }
 
 /// The keys one `generate` has written, each with where its text is in the
@@ -176,6 +180,7 @@ impl<'a> Generator<'a> {
             stack: nupur::stack::StackGuard::new(ruby),
             rec: None,
             keys,
+            state: None,
         }
     }
 
@@ -451,43 +456,69 @@ impl<'a> Generator<'a> {
     /// keeps its indentation.
     fn state(&mut self) -> Result<Value, Error> {
         let ruby = self.ruby;
+        let depth = nupur::build::int(ruby, i64::try_from(self.depth).unwrap_or(i64::MAX))?;
+        if let Some(state) = self.state {
+            /* The depth is written at each call, not only when it changed: a
+             * `to_json` that generated with the state itself may have left
+             * its own. */
+            match RHash::from_value(state) {
+                Some(h) => nupur::build::aset(h, DEPTH.symbol(ruby)?, depth)?,
+                None => {
+                    #[cfg_attr(
+                        dylint_lib = "nupur_lints",
+                        allow(
+                            runs_callers_ruby,
+                            reason = "JSON::State#depth= is the json gem's own, called only to give its to_json the depth"
+                        )
+                    )]
+                    nupur::rb::call::public_method(
+                        state,
+                        SET_DEPTH.get(ruby)?,
+                        &[depth.as_value()],
+                    )?;
+                }
+            }
+            return Ok(state);
+        }
         let opts = self.opts;
         let h = nupur::build::hash(ruby)?;
-        for (name, bytes) in [
-            ("indent", &opts.indent),
-            ("space", &opts.space),
-            ("space_before", &opts.space_before),
-            ("object_nl", &opts.object_nl),
-            ("array_nl", &opts.array_nl),
+        for (name, text) in [
+            (&OPT_INDENT, &opts.indent),
+            (&OPT_SPACE, &opts.space),
+            (&OPT_SPACE_BEFORE, &opts.space_before),
+            (&OPT_OBJECT_NL, &opts.object_nl),
+            (&OPT_ARRAY_NL, &opts.array_nl),
         ] {
             /* Each option was read as checked UTF-8 text. */
-            let s = nupur::string::utf8_str_trusting(ruby, bytes)?;
-            nupur::build::aset(h, nupur::build::symbol(ruby, name)?, s)?;
+            let s = nupur::string::utf8_str_trusting(ruby, text)?;
+            nupur::build::aset(h, name.symbol(ruby)?, s)?;
         }
-        for (name, n) in [("max_nesting", opts.max_nesting), ("depth", self.depth)] {
-            let n = nupur::build::int(ruby, i64::try_from(n).unwrap_or(i64::MAX))?;
-            nupur::build::aset(h, nupur::build::symbol(ruby, name)?, n)?;
-        }
+        let n = nupur::build::int(ruby, i64::try_from(opts.max_nesting).unwrap_or(i64::MAX))?;
+        nupur::build::aset(h, OPT_MAX_NESTING.symbol(ruby)?, n)?;
+        nupur::build::aset(h, DEPTH.symbol(ruby)?, depth)?;
         for (name, b) in [
-            ("allow_nan", opts.allow_nan),
-            ("ascii_only", opts.ascii_only),
-            ("script_safe", opts.script_safe),
-            ("allow_duplicate_key", opts.allow_duplicate_key),
+            (&OPT_ALLOW_NAN, opts.allow_nan),
+            (&OPT_ASCII_ONLY, opts.ascii_only),
+            (&OPT_SCRIPT_SAFE, opts.script_safe),
+            (&OPT_ALLOW_DUPLICATE_KEY, opts.allow_duplicate_key),
         ] {
-            let v = ruby.boolean(b);
-            nupur::build::aset(h, nupur::build::symbol(ruby, name)?, v)?;
+            nupur::build::aset(h, name.symbol(ruby)?, ruby.boolean(b))?;
         }
-        let Some(state_class) = json_state_class(ruby)? else {
-            return Ok(h.as_value());
+        let state = match json_state_class(ruby)? {
+            None => h.as_value(),
+            Some(state_class) =>
+            {
+                #[cfg_attr(
+                    dylint_lib = "nupur_lints",
+                    allow(
+                        runs_callers_ruby,
+                        reason = "JSON::State.new is the json gem's own, called only to hand its to_json a state"
+                    )
+                )]
+                nupur::rb::call::public_method(state_class, NEW.get(ruby)?, &[h.as_value()])?
+            }
         };
-        #[cfg_attr(
-            dylint_lib = "nupur_lints",
-            allow(
-                runs_callers_ruby,
-                reason = "JSON::State.new is the json gem's own, called only to hand its to_json a state"
-            )
-        )]
-        let state = nupur::rb::call::call_method(ruby, state_class, "new", &[h.as_value()])?;
+        self.state = Some(state);
         Ok(state)
     }
 
@@ -954,6 +985,19 @@ impl<'a> Generator<'a> {
 
 static TO_JSON: IdConst = IdConst::new(c"to_json");
 static TO_S: IdConst = IdConst::new(c"to_s");
+static NEW: IdConst = IdConst::new(c"new");
+static SET_DEPTH: IdConst = IdConst::new(c"depth=");
+static DEPTH: IdConst = IdConst::new(c"depth");
+static OPT_INDENT: IdConst = IdConst::new(c"indent");
+static OPT_SPACE: IdConst = IdConst::new(c"space");
+static OPT_SPACE_BEFORE: IdConst = IdConst::new(c"space_before");
+static OPT_OBJECT_NL: IdConst = IdConst::new(c"object_nl");
+static OPT_ARRAY_NL: IdConst = IdConst::new(c"array_nl");
+static OPT_MAX_NESTING: IdConst = IdConst::new(c"max_nesting");
+static OPT_ALLOW_NAN: IdConst = IdConst::new(c"allow_nan");
+static OPT_ASCII_ONLY: IdConst = IdConst::new(c"ascii_only");
+static OPT_SCRIPT_SAFE: IdConst = IdConst::new(c"script_safe");
+static OPT_ALLOW_DUPLICATE_KEY: IdConst = IdConst::new(c"allow_duplicate_key");
 
 /// `JSON::State`, when the json gem is loaded (or set to autoload); `None`
 /// when it is not, and nothing is loaded to find out.
