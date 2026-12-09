@@ -355,15 +355,5 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     Ok(())
 }
 
-/* The extension's one exported name, and its one `unsafe` beside `bytes`'s
- * 16-byte loads. */
-#[allow(
-    unsafe_code,
-    reason = "Ruby's entry point: `no_mangle` so Ruby finds it, `run_init` under the GVL Ruby holds"
-)]
-#[no_mangle]
-#[allow(non_snake_case)]
-pub extern "C" fn Init_nupur_json() {
-    // SAFETY: Ruby calls `Init_nupur_json` on its thread, with the GVL held.
-    unsafe { nupur::rb::method::run_init(check, init) };
-}
+/* The extension's one exported name. */
+nupur::init!(Init_nupur_json, check, init);

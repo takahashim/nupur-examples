@@ -21,7 +21,7 @@
 //! The raw-bytes output is deliberately absent: Nupur makes UTF-8 Strings
 //! only, and a hash's bytes would need an ASCII-8BIT one (see `gaps.md`).
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![warn(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use argon2::password_hash::phc::{ParamsString, Salt};
@@ -212,16 +212,5 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     Ok(())
 }
 
-/* The one `unsafe` of the extension, and the one exported name: Nupur's
- * `run_init` is called from here alone, with the GVL Ruby holds for an
- * `Init_`. */
-#[allow(
-    unsafe_code,
-    reason = "Ruby's entry point: `no_mangle` so Ruby finds it, `run_init` under the GVL Ruby holds"
-)]
-#[no_mangle]
-#[allow(non_snake_case)]
-pub extern "C" fn Init_nupur_argon2() {
-    // SAFETY: Ruby calls `Init_nupur_argon2` on its thread, with the GVL held.
-    unsafe { rb::method::run_init(check, init) };
-}
+/* The extension's one exported name. */
+nupur::init!(Init_nupur_argon2, check, init);
