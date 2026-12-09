@@ -127,6 +127,16 @@ RSpec.describe "NupurJSON.parse" do
     same("[" * 300 + "]" * 300, max_nesting: 0)
   end
 
+  it "reads a nesting of some hundreds on a Fiber's stack and a Thread's, as on the main one" do
+    # A frame a level is a few hundred bytes: a Fiber's stack ran out near
+    # 150 levels while an Error, and every Result of one, was 280 bytes.
+    src = '{"a":[' * 250 + "1" + "]}" * 250
+    want = JSON.parse(src, max_nesting: 0)
+    expect(NupurJSON.parse(src, max_nesting: 0)).to eq(want)
+    expect(Fiber.new { NupurJSON.parse(src, max_nesting: 0) }.resume).to eq(want)
+    expect(Thread.new { NupurJSON.parse(src, max_nesting: 0) }.value).to eq(want)
+  end
+
   it "refuses nesting past the native stack's room rather than overflowing it" do
     expect { NupurJSON.parse("[" * 1_000_000 + "]" * 1_000_000, max_nesting: 0) }
       .to raise_error(NupurJSON::NestingError)

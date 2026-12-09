@@ -1,4 +1,0 @@
-# Nupur's `rb::Error` holds its message inline (256 bytes, so that making one
-# allocates nothing), which puts every `Result<_, Error>` past clippy's
-# 128-byte default for `result_large_err`. Makiri sets the same threshold.
-large-error-threshold = 288

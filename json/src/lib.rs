@@ -260,8 +260,8 @@ fn parse_source(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * checked by std's validator. */
     let known = source.scanned_utf8()?;
     /* The closure answers the value alone and leaves an error here: a
-     * `Result` of an `Error` (0x110 bytes) is copied whole as it is handed
-     * back, on every call, success or not. */
+     * `Result` handed back through the locked read is moved whole, twice,
+     * on every call, where a value is a word. */
     let mut failed = None;
     let doc = source.with_locked_bytes(|bytes| {
         if !known && core::str::from_utf8(bytes).is_err() {

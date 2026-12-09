@@ -1203,10 +1203,6 @@ fn span_bytes(s: &[u8], a: u32, b: u32) -> &[u8] {
 
 /// Why an object was not read: an error, or a duplicate key found in a
 /// batch, whose name a second, pair-by-pair read finds.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Nupur's Error holds its message inline, so it is never boxed"
-)]
 enum ObjectError {
     Dup,
     Failed(Error),

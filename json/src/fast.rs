@@ -23,10 +23,6 @@ fn count(n: usize) -> u32 {
 }
 
 /// Why the program stopped: read the text again the other way, or an error.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Nupur's Error holds its message inline, so it is never boxed"
-)]
 pub(super) enum Back {
     Again,
     Failed(Error),
