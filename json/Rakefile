@@ -6,21 +6,34 @@ ROOT = __dir__
 # Per Ruby, as rake-compiler keys its own: a Makefile is written for one.
 BUILD = File.join(ROOT, "tmp", RUBY_VERSION)
 
-desc "Build the extension into tmp/"
-task :compile do
-  FileUtils.mkdir_p(BUILD)
-  Dir.chdir(BUILD) do
+# The specs' build: release with overflow checks on (Cargo.toml's
+# `checked` profile), so an overflow the specs reach panics.
+CHECKED = File.join(ROOT, "tmp", "#{RUBY_VERSION}-checked")
+
+def build_in(dir, profile)
+  FileUtils.mkdir_p(dir)
+  Dir.chdir(dir) do
     extconf = File.join(ROOT, "extconf.rb")
     if !File.exist?("Makefile") || File.mtime(extconf) > File.mtime("Makefile")
-      sh FileUtils::RUBY, extconf
+      sh({ "NUPUR_JSON_PROFILE" => profile }, FileUtils::RUBY, extconf)
     end
     sh "make"
   end
 end
 
-desc "Run the specs against the built extension"
-task spec: :compile do
-  sh FileUtils::RUBY, "-S", "rspec", "-I", BUILD, File.join(ROOT, "spec")
+desc "Build the extension into tmp/"
+task :compile do
+  build_in(BUILD, "release")
+end
+
+desc "Build the extension with overflow checks on into tmp/, for the specs"
+task "compile:checked" do
+  build_in(CHECKED, "checked")
+end
+
+desc "Run the specs against the extension built with overflow checks on"
+task spec: "compile:checked" do
+  sh FileUtils::RUBY, "-S", "rspec", "-I", CHECKED, File.join(ROOT, "spec")
 end
 
 desc "The export gate: only Init_nupur_json and ruby_abi_version may be exported"

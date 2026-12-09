@@ -27,6 +27,8 @@ mod escape;
 mod fpconv;
 mod generate;
 mod parse;
+#[cfg(feature = "gc_probe")]
+mod probe;
 mod tape;
 
 use nupur::args::{scan, string_arg, Shape};
@@ -185,7 +187,8 @@ fn run_generate(ruby: &Ruby, args: &[Value], pretty: bool) -> Result<Value, Erro
      * `to_json` that generates again takes a fresh one - and put back
      * emptied, a buffer past `KEEP` bytes dropped rather than held. */
     let out = OUT.with(|cell| cell.take());
-    let mut g = generate::Generator::new(ruby, &opts, out);
+    let mut keys = generate::KeyCache::new(ruby);
+    let mut g = generate::Generator::new(ruby, &opts, out, &mut keys);
     g.value(a.required(0))?;
     let mut out = g.finish();
     /* The generator writes UTF-8: its strings checked or transcoded, a
@@ -217,7 +220,25 @@ fn pretty_generate(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
 }
 
 /// `parse(source, opts = nil)`.
+///
+/// Kept small, and with it the trampoline's frame this is inlined into: a
+/// large source clears the stack below first (`nupur::stack::clear_below`),
+/// so that no word of the last document is there while this parse's GCs
+/// run, and only then does the parse build its frames there
+/// ([`parse_source`]).
 fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
+    if args
+        .first()
+        .and_then(|&v| nupur::rb::RString::from_value(v))
+        .is_some_and(|s| s.len() >= CLEAR_FROM)
+    {
+        nupur::stack::clear_below(ruby, CLEAR_BYTES);
+    }
+    parse_source(ruby, args)
+}
+
+#[inline(never)]
+fn parse_source(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let a = scan(ruby, args, Shape::positional(1, 1))?;
     let source = string_arg(a.required(0))?;
     let mut opts = parse::Options::default();
@@ -230,7 +251,7 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
             nupur::string::ReadError::Oom => errors::no_memory(),
             _ => errors::parser_error("source is not valid UTF-8"),
         })?;
-        return parse::Parser::new(ruby, &opts, text.as_str().as_bytes()).document();
+        return parse::DocumentParser::new(ruby, &opts, text.as_str().as_bytes()).document();
     }
     /* Read in place, with no copy, while Ruby keeps the String from
      * changing (`with_locked_bytes`). Its UTF-8 is Ruby's answer when Ruby
@@ -238,13 +259,41 @@ fn parse(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
      * ASCII-8BIT source, read as UTF-8 bytes as the json gem reads it, is
      * checked by std's validator. */
     let known = source.scanned_utf8()?;
-    source.with_locked_bytes(|bytes| {
+    /* The closure answers the value alone and leaves an error here: a
+     * `Result` handed back through the locked read is moved whole, twice,
+     * on every call, where a value is a word. */
+    let mut failed = None;
+    let doc = source.with_locked_bytes(|bytes| {
         if !known && core::str::from_utf8(bytes).is_err() {
-            return Err(errors::parser_error("source is not valid UTF-8"));
+            failed = Some(errors::parser_error("source is not valid UTF-8"));
+            return None;
         }
-        parse::Parser::new(ruby, &opts, bytes).document()
-    })?
+        match parse::DocumentParser::new(ruby, &opts, bytes).document() {
+            Ok(v) => Some(v),
+            Err(e) => {
+                failed = Some(e);
+                None
+            }
+        }
+    })?;
+    match doc {
+        Some(v) => {
+            #[cfg(feature = "gc_probe")]
+            probe::record(ruby, v)?;
+            Ok(v)
+        }
+        None => Err(failed
+            .unwrap_or_else(|| nupur::rb::error::internal_error("a parse failed with no error"))),
+    }
 }
+
+/// The source length from which a parse first clears the stack below it:
+/// a smaller one leaves little to keep, and allocates too little to start
+/// a GC often.
+const CLEAR_FROM: usize = 16 * 1024;
+
+/// How much: the frames a parse builds (about 45KB), with room.
+const CLEAR_BYTES: usize = 64 * 1024;
 
 /* ---- Init ---- */
 
@@ -306,15 +355,5 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     Ok(())
 }
 
-/* The extension's one exported name, and its one `unsafe` beside `bytes`'s
- * 16-byte loads. */
-#[allow(
-    unsafe_code,
-    reason = "Ruby's entry point: `no_mangle` so Ruby finds it, `run_init` under the GVL Ruby holds"
-)]
-#[no_mangle]
-#[allow(non_snake_case)]
-pub extern "C" fn Init_nupur_json() {
-    // SAFETY: Ruby calls `Init_nupur_json` on its thread, with the GVL held.
-    unsafe { nupur::rb::method::run_init(check, init) };
-}
+/* The extension's one exported name. */
+nupur::init!(Init_nupur_json, check, init);

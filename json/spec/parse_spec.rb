@@ -43,6 +43,14 @@ RSpec.describe "NupurJSON.parse" do
     end
   end
 
+  it "reads a fraction under a 19-digit negative exponent as zero, where json wraps to Infinity" do
+    %w[0.12e-9223372036854775807 -1.25e-9223372036854775807 0.12e-9223372036854775806].each do |t|
+      zero = t.start_with?("-") ? -0.0 : 0.0
+      expect([NupurJSON.parse(t)].pack("D")).to eq([zero].pack("D")), t
+      expect([NupurJSON.load("[#{t}]").to_ruby[0]].pack("D")).to eq([zero].pack("D")), t
+    end
+  end
+
   it "refuses what json refuses in a number" do
     %w[01 -01 1. .5 - -a 1e 1e+ +1 NaN Infinity -Infinity].each { same(_1) }
   end
@@ -117,6 +125,16 @@ RSpec.describe "NupurJSON.parse" do
     same("[" * 100 + "]" * 100)
     same("[" * 101 + "]" * 101)
     same("[" * 300 + "]" * 300, max_nesting: 0)
+  end
+
+  it "reads a nesting of some hundreds on a Fiber's stack and a Thread's, as on the main one" do
+    # A frame a level is a few hundred bytes: a Fiber's stack ran out near
+    # 150 levels while an Error, and every Result of one, was 280 bytes.
+    src = '{"a":[' * 250 + "1" + "]}" * 250
+    want = JSON.parse(src, max_nesting: 0)
+    expect(NupurJSON.parse(src, max_nesting: 0)).to eq(want)
+    expect(Fiber.new { NupurJSON.parse(src, max_nesting: 0) }.resume).to eq(want)
+    expect(Thread.new { NupurJSON.parse(src, max_nesting: 0) }.value).to eq(want)
   end
 
   it "refuses nesting past the native stack's room rather than overflowing it" do

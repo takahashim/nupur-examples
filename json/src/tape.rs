@@ -930,7 +930,8 @@ impl Builder<'_> {
                 .map(|_| ());
         }
         if let Some(p) = point {
-            exponent -= (nd - p) as i64;
+            /* Saturating, as `parse`'s: past `i64::MIN` is past the low end. */
+            exponent = exponent.saturating_sub((nd - p) as i64);
         }
         let ndi = nd as i64;
         let d = if exponent >= i64::from(i32::MAX) {

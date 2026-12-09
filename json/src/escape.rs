@@ -16,6 +16,85 @@ pub struct Mode {
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+/// `b` in a 32-byte buffer, when it fits: two fixed-size loads that may
+/// overlap, rather than a copy of `b`'s length - which is a call to
+/// `memmove`, and the keys and values of a document are mostly short.
+#[inline(always)]
+fn pack(b: &[u8]) -> Option<[u8; 32]> {
+    let n = b.len();
+    let mut buf = [0u8; 32];
+    if n > 32 {
+        return None;
+    } else if n >= 16 {
+        buf[..16].copy_from_slice(&b[..16]);
+        buf[n - 16..n].copy_from_slice(&b[n - 16..]);
+    } else if n >= 8 {
+        buf[..8].copy_from_slice(&b[..8]);
+        buf[n - 8..n].copy_from_slice(&b[n - 8..]);
+    } else if n >= 4 {
+        buf[..4].copy_from_slice(&b[..4]);
+        buf[n - 4..n].copy_from_slice(&b[n - 4..]);
+    } else if n > 0 {
+        buf[0] = b[0];
+        buf[n / 2] = b[n / 2];
+        buf[n - 1] = b[n - 1];
+    }
+    Some(buf)
+}
+
+/// `b` appended to `out`, its room reserved fallibly: up to 32 bytes, with
+/// that much room already, as one block ([`pack`], `bytes::put_block`) and
+/// no call.
+#[inline(always)]
+pub fn append(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ()> {
+    let n = b.len();
+    if n <= 32 && out.capacity() - out.len() >= 32 {
+        /* From 8 bytes on, its first block and its last, which may
+         * overlap, each stored straight from `b`; a shorter one is packed
+         * first. */
+        if let (Some(head), Some(tail)) = (b.first_chunk::<16>(), b.last_chunk::<16>()) {
+            if crate::bytes::put_block(out, head, n - 16) && crate::bytes::put_block(out, tail, 16)
+            {
+                return Ok(());
+            }
+        } else if let (Some(head), Some(tail)) = (b.first_chunk::<8>(), b.last_chunk::<8>()) {
+            if crate::bytes::put_block(out, head, n - 8) && crate::bytes::put_block(out, tail, 8) {
+                return Ok(());
+            }
+        } else if let Some(buf) = pack(b) {
+            if crate::bytes::put_block(out, &buf, n) {
+                return Ok(());
+            }
+        }
+    }
+    out.try_reserve(b.len()).map_err(|_| ())?;
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+/// `out[from..from + n]` appended to `out` again, as [`append`] appends:
+/// `false`, nothing appended, when `out` does not hold those bytes.
+#[inline(always)]
+pub fn append_within(out: &mut Vec<u8>, from: usize, n: usize) -> Result<bool, ()> {
+    let Some(end) = from.checked_add(n).filter(|&e| e <= out.len()) else {
+        return Ok(false);
+    };
+    /* Straight from where the bytes are, when 32 of them are there. */
+    if crate::bytes::put_again(out, from, n) {
+        return Ok(true);
+    }
+    if out.capacity() - out.len() >= 32 {
+        if let Some(buf) = out.get(from..end).and_then(pack) {
+            if crate::bytes::put_block(out, &buf, n) {
+                return Ok(true);
+            }
+        }
+    }
+    out.try_reserve(n).map_err(|_| ())?;
+    out.extend_from_within(from..end);
+    Ok(true)
+}
+
 fn push_u(out: &mut Vec<u8>, unit: u32) {
     out.extend_from_slice(b"\\u");
     for shift in [12, 8, 4, 0] {
@@ -40,10 +119,18 @@ const SETS: [crate::bytes::ByteSet; 4] = [
     crate::bytes::ByteSet::new(0x20, b"\"\\/\xe2", true),
 ];
 
+/// The set of the mode with neither option, the usual one: named apart,
+/// so the scan for it is compiled for its bytes - a set chosen as the scan
+/// starts is tested for every way a set can be, each block.
+const PLAIN: crate::bytes::ByteSet = SETS[0];
+
 /// The first index from `i` whose byte may need escaping, or `s.len()`:
 /// sixteen bytes at a time (Nupur's `bytes::find`).
 #[inline]
 fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
+    if !mode.script_safe && !mode.ascii_only {
+        return crate::bytes::find(s, i, &PLAIN);
+    }
     let set = &SETS[usize::from(mode.script_safe) | (usize::from(mode.ascii_only) << 1)];
     crate::bytes::find(s, i, set)
 }
@@ -52,7 +139,31 @@ fn skip_plain(s: &[u8], i: usize, mode: Mode) -> usize {
 /// fallibly as it goes - the string's length up front, twelve more bytes
 /// for each escape - so a failed allocation is `Err`, never an abort, and
 /// no string reserves six times its length at once.
+#[inline(always)]
 pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
+    /* A string of at most 14 bytes with nothing to escape, the common key
+     * and value, in the usual mode: its quotes put around it in a register,
+     * and all of it stored as one block. Inlined into the caller: the rest
+     * is a function of its own, whose frame a short string does not pay
+     * for. */
+    if s.len() <= 14 && !mode.script_safe && !mode.ascii_only && out.capacity() - out.len() >= 16 {
+        if let Some(block) = crate::bytes::plain_block(s, &PLAIN) {
+            let n = s.len();
+            let close = u32::try_from(8 * (n + 1)).unwrap_or(0);
+            let quoted =
+                (u128::from_le_bytes(block) << 8) | u128::from(b'"') | (u128::from(b'"') << close);
+            if crate::bytes::put_block(out, &quoted.to_le_bytes(), n + 2) {
+                return Ok(());
+            }
+        }
+    }
+    write_quoted_long(s, mode, out)
+}
+
+/// [`write_quoted`], for a string longer than a block or with a byte to
+/// escape.
+#[inline(never)]
+fn write_quoted_long(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
     out.try_reserve(s.len().saturating_add(2)).map_err(|_| ())?;
     out.push(b'"');
     let mut run = 0;
@@ -60,7 +171,7 @@ pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
     loop {
         i = skip_plain(s, i, mode);
         let Some(&b) = s.get(i) else { break };
-        out.extend_from_slice(&s[run..i]);
+        append(out, &s[run..i])?;
         out.try_reserve(12).map_err(|_| ())?;
         let next = escape_one(s, i, mode, out);
         if next == i {
@@ -74,7 +185,7 @@ pub fn write_quoted(s: &[u8], mode: Mode, out: &mut Vec<u8>) -> Result<(), ()> {
         run = i;
         let _ = b;
     }
-    out.extend_from_slice(&s[run..]);
+    append(out, &s[run..])?;
     out.try_reserve(1).map_err(|_| ())?;
     out.push(b'"');
     Ok(())

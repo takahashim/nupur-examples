@@ -16,14 +16,28 @@ path = "src/lib.rs"
 [dependencies]
 # The binding layer, from a Nupur checkout beside this repository. A git
 # dependency with a `rev` replaces this once the trial settles.
-nupur = { path = "../../nupur/nupur" }
+# `machine`: the parser writes a document as a program for the layer's
+# machine (`src/fast.rs`), an unstable part of it.
+nupur = { path = "../../nupur/nupur", features = ["machine"] }
 
 [workspace]
 
+[features]
+# A debugging jig (src/probe.rs): which GC roots hold the last parse's
+# result during the next parse.
+gc_probe = []
+
 # As Nupur's test extension: a panic reaches Ruby as an exception, never
-# an abort. Overflow checks stay on in release, as Makiri keeps them.
+# an abort. Overflow checks are off in release, where they cost the hot
+# loops up to a tenth: arithmetic an input can overflow is checked where it
+# is written (`checked_*`, `saturating_*`), and the rest is bounded by what
+# it counts. The specs run on `checked`, release with the checks on, so an
+# overflow they reach still panics there.
 [profile.release]
 panic = "unwind"
+
+[profile.checked]
+inherits = "release"
 overflow-checks = true
 
 [profile.dev]

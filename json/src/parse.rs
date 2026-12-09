@@ -47,12 +47,16 @@ impl Default for Options {
 /// in the json gem); the native stack is asked at every level too.
 const HARD_DEPTH: u64 = 100_000;
 
-pub struct Parser<'a> {
+#[path = "fast.rs"]
+mod fast;
+
+pub struct Parser<'a, const V: usize> {
     ruby: &'a Ruby,
     opts: &'a Options,
     s: &'a [u8],
     pos: usize,
-    stack_low: fn() -> bool,
+    /// The native-stack check, asked at every container.
+    guard: nupur::stack::StackGuard,
     /// A string's bytes, decoded; reused from one string to the next.
     scratch: Vec<u8>,
     /// The keys made so far, by their bytes in the input.
@@ -61,7 +65,7 @@ pub struct Parser<'a> {
     /// the stack of the `parse` call, inside the parser, where the GC's
     /// stack scan sees them. Each container's run starts where the stack
     /// stood when it began.
-    stack: [Value; VSTACK],
+    stack: [Value; V],
     top: usize,
     /// Strings with no escape whose Strings are not made yet: each the
     /// stack slot it goes in and its bytes' offsets in the input, in the
@@ -72,17 +76,21 @@ pub struct Parser<'a> {
     npend: usize,
 }
 
-impl<'a> Parser<'a> {
-    pub fn new(ruby: &'a Ruby, opts: &'a Options, s: &'a [u8]) -> Parser<'a> {
+/// A parser of a document: read by the machine ([`fast`]), which keeps no
+/// value stack of its own (`V` = 0).
+pub type DocumentParser<'a> = Parser<'a, 0>;
+
+impl<'a, const V: usize> Parser<'a, V> {
+    pub fn new(ruby: &'a Ruby, opts: &'a Options, s: &'a [u8]) -> Parser<'a, V> {
         Parser {
             ruby,
             opts,
             s,
             pos: 0,
-            stack_low: nupur::stack::stack_probe(ruby),
+            guard: nupur::stack::StackGuard::new(ruby),
             scratch: Vec::new(),
             keys: KeyCache::new(),
-            stack: [ruby.qnil(); VSTACK],
+            stack: [ruby.qnil(); V],
             top: 0,
             pend: [(0, 0, 0); PEND],
             npend: 0,
@@ -90,7 +98,26 @@ impl<'a> Parser<'a> {
     }
 
     /// The one value the whole text holds.
+    ///
+    /// Read first as a program for a machine ([`fast`]), which builds the
+    /// values a buffer of steps at a time; what it cannot say - a duplicate
+    /// key to name, a nesting deeper than its stack - is read again from
+    /// the start, value by value.
+    ///
+    /// The value-by-value reader is a parser of its own, with the value
+    /// stack the machine's reader does without: made only when it is
+    /// needed, so a document the machine reads pays for neither its frame
+    /// nor its stack's filling.
     pub fn document(&mut self) -> Result<Value, Error> {
+        match self.fast_document() {
+            Ok(v) => Ok(v),
+            Err(fast::Back::Failed(e)) => Err(e),
+            Err(fast::Back::Again) => read_by_values(self.ruby, self.opts, self.s),
+        }
+    }
+
+    /// The one value the whole text holds, read value by value.
+    fn by_values(&mut self) -> Result<Value, Error> {
         self.skip_ws()?;
         if self.pos >= self.s.len() {
             return Err(self.error_here("unexpected end of input"));
@@ -141,7 +168,7 @@ impl<'a> Parser<'a> {
 
     /// Skip whitespace (and comments, under `allow_comments`). Most calls
     /// find none, so that case returns here, inlined; a run is
-    /// `skip_ws_run`'s.
+    /// [`skip_blank`]'s, and a comment `skip_ws_run`'s.
     #[inline(always)]
     fn skip_ws(&mut self) -> Result<(), Error> {
         match self.s.get(self.pos) {
@@ -155,7 +182,18 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 Ok(())
             }
-            Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') => self.skip_ws_run(),
+            /* A run of whitespace - a newline and its indentation, mostly:
+             * skipped by a function that fails nothing and keeps no frame
+             * ([`skip_blank`]). Only a comment after it needs the reader
+             * that can fail. */
+            Some(b' ' | b'\t' | b'\n' | b'\r') => {
+                self.pos = skip_blank(self.s, self.pos);
+                if self.opts.allow_comments && self.s.get(self.pos) == Some(&b'/') {
+                    return self.skip_ws_run();
+                }
+                Ok(())
+            }
+            Some(b'/') if self.opts.allow_comments => self.skip_ws_run(),
             _ => Ok(()),
         }
     }
@@ -286,18 +324,28 @@ impl<'a> Parser<'a> {
     /// A container at `depth` (1 for the outermost) about to hold a value:
     /// past `max_nesting` it is refused - the json gem counts a container
     /// only once it holds something, so `[[]]` passes `max_nesting: 1`.
-    fn check_depth(&self, depth: u64) -> Result<(), Error> {
+    #[inline(always)]
+    fn check_depth(&mut self, depth: u64) -> Result<(), Error> {
+        let max = self.opts.max_nesting;
+        if (max == 0 || depth <= max) && depth <= HARD_DEPTH && !self.guard.low() {
+            return Ok(());
+        }
+        self.too_deep(depth)
+    }
+
+    /// [`check_depth`](Self::check_depth)'s refusal, out of line.
+    #[cold]
+    #[inline(never)]
+    fn too_deep(&mut self, depth: u64) -> Result<(), Error> {
         let max = self.opts.max_nesting;
         if max != 0 && depth > max {
             return Err(nesting_error(format_args!(
                 "nesting of {depth} is too deep"
             )));
         }
-        /* The native stack is asked every eighth level: Ruby's check keeps
-         * a margin (16 KiB) that eight of these frames stay well inside,
-         * and asking reads thread-local state, which every container
-         * would otherwise pay for. */
-        if depth > HARD_DEPTH || (depth.is_multiple_of(8) && (self.stack_low)()) {
+        /* The guard asks Ruby only as the stack goes deeper than it has
+         * been, not at each of a document's many containers. */
+        if depth > HARD_DEPTH || self.guard.low() {
             return Err(nesting_error(format_args!(
                 "nesting of {depth} is too deep for the native stack"
             )));
@@ -323,7 +371,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws()?;
             let (mut v, span) = self.element(depth)?;
-            if self.top - base == BATCH || self.top == VSTACK {
+            if self.top - base == BATCH || self.top == V {
                 self.make_pending(base)?;
                 a = Some(flush_array(
                     ruby,
@@ -333,7 +381,7 @@ impl<'a> Parser<'a> {
                 self.top = base;
             }
             if let Some(span) = span {
-                if self.top < VSTACK {
+                if self.top < V {
                     self.defer(self.top, span)?;
                 } else {
                     v = self.make_span(span)?;
@@ -445,7 +493,7 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             self.skip_ws()?;
-            let on_stack = batched && self.top + 2 <= VSTACK;
+            let on_stack = batched && self.top + 2 <= V;
             let (v, span) = if on_stack {
                 self.element(depth)?
             } else {
@@ -545,7 +593,26 @@ impl<'a> Parser<'a> {
     /// The string at the cursor, decoded: in place in the input when it
     /// holds no escape (the common case, with no copy), else into
     /// `scratch`.
+    ///
+    /// The common case is found here, in the caller: one scan, in a
+    /// function that fails nothing ([`plain_end`]), and the offsets it
+    /// answers. Only a string with an escape, or one that is not a string,
+    /// reaches the reader that can fail, whose frame has room for an error.
+    #[inline(always)]
     fn string(&mut self) -> Result<Text, Error> {
+        let body = self.pos + 1;
+        let end = plain_end(self.s, body, !self.opts.allow_control_characters);
+        if self.s.get(end) == Some(&b'"') {
+            self.pos = end + 1;
+            return Ok(Text::Input(body, end));
+        }
+        self.string_decoded()
+    }
+
+    /// [`string`](Self::string), for a string that is not plain to its
+    /// closing quote.
+    #[inline(never)]
+    fn string_decoded(&mut self) -> Result<Text, Error> {
         let start = self.pos;
         self.pos += 1; // '"'
         let body = self.pos;
@@ -819,10 +886,17 @@ impl<'a> Parser<'a> {
     /// cache of its own: a document repeats its keys, and a hit costs no
     /// call into Ruby at all.
     fn make_key(&mut self, t: Text) -> Result<Key, Error> {
-        if let Text::Input(a, b) = t {
-            if let Some(v) = self.keys.get(self.s, a, b) {
-                return Ok(v);
-            }
+        let found = match t {
+            Text::Input(a, b) => self.keys.get(self.s, a, b),
+            Text::Scratch => Found::Miss(NO_SET),
+        };
+        self.make_key_found(t, found)
+    }
+
+    /// [`make_key`](Self::make_key), what the cache holds of it looked up.
+    fn make_key_found(&mut self, t: Text, found: Found) -> Result<Key, Error> {
+        if let Found::Key(k) = found {
+            return Ok(k);
         }
         let key = if self.opts.symbolize_names {
             let name = core::str::from_utf8(self.text(t))
@@ -835,7 +909,11 @@ impl<'a> Parser<'a> {
             )?)
         };
         if let Text::Input(a, b) = t {
-            self.keys.put(self.s, a, b, key);
+            match found {
+                Found::Seen(i) => self.keys.fill(i, key),
+                Found::Miss(i) => self.keys.put(i, a, b, Some(key)),
+                Found::Key(_) => {}
+            }
         }
         Ok(key)
     }
@@ -863,17 +941,7 @@ impl<'a> Parser<'a> {
             }
         }
         let mut mantissa: u64 = 0;
-        let digits = |i: &mut usize, acc: &mut u64| {
-            let from = *i;
-            while let Some(&d) = s.get(*i) {
-                if !d.is_ascii_digit() {
-                    break;
-                }
-                *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
-                *i += 1;
-            }
-            *i - from
-        };
+        let digits = |i: &mut usize, acc: &mut u64| scan_digits(s, i, acc);
         let int_start = i;
         let mut mantissa_digits = digits(&mut i, &mut mantissa);
         let bad = mantissa_digits == 0 || (mantissa_digits > 1 && s.get(int_start) == Some(&b'0'));
@@ -936,7 +1004,10 @@ impl<'a> Parser<'a> {
         }
 
         if let Some(p) = point {
-            exponent -= i64::try_from(mantissa_digits - p).unwrap_or(0);
+            /* Saturating: a 19-digit negative exponent less the fraction's
+             * digits goes past `i64::MIN`, which is "past the low end" as
+             * the sentinel below is. */
+            exponent = exponent.saturating_sub(i64::try_from(mantissa_digits - p).unwrap_or(0));
         }
         let digits_i = i64::try_from(mantissa_digits).unwrap_or(i64::MAX);
         let d = if exponent >= i64::from(i32::MAX) {
@@ -977,12 +1048,152 @@ impl<'a> Parser<'a> {
 /// How many elements, or pairs, go into an Array or a Hash in one call.
 const BATCH: usize = 32;
 
+/// The text read value by value ([`Parser::document`]'s fallback), by a
+/// parser with a value stack: out of line, so its frame is on the stack
+/// only while it runs.
+#[inline(never)]
+fn read_by_values(ruby: &Ruby, opts: &Options, s: &[u8]) -> Result<Value, Error> {
+    Parser::<VSTACK>::new(ruby, opts, s).by_values()
+}
+
 /// The value stack's size: BATCH-sized runs for 32 levels of nesting
 /// before a level falls back to one call per element.
 const VSTACK: usize = 2048;
 
 /// The most strings left to be made at once ([`Parser::make_pending`]).
 const PEND: usize = 32;
+
+/// The first index from `i` whose byte is not JSON whitespace, or
+/// `s.len()`. After a newline, a run of spaces - indentation - is taken
+/// eight bytes at a time, as the json gem takes it: the first byte that is
+/// not a space is found in one step, from the word's trailing zero bytes
+/// once spaces are xored away.
+#[inline(never)]
+fn skip_blank(s: &[u8], mut i: usize) -> usize {
+    loop {
+        match s.get(i) {
+            Some(b'\n') => {
+                i += 1;
+                while let Some(chunk) = s.get(i..i + 8) {
+                    let mut word = [0u8; 8];
+                    word.copy_from_slice(chunk);
+                    let x = u64::from_le_bytes(word) ^ 0x2020_2020_2020_2020;
+                    if x == 0 {
+                        i += 8;
+                        continue;
+                    }
+                    i += usize::try_from(x.trailing_zeros() / 8).unwrap_or(0);
+                    break;
+                }
+            }
+            Some(b' ' | b'\t' | b'\r') => i += 1,
+            _ => return i,
+        }
+    }
+}
+
+/// Set in [`plain_number`]'s end when the number is a Float.
+const FLOAT: usize = 1 << (usize::BITS - 1);
+
+/// The number of `s` at `pos`, when it is a plain one - an Integer of at
+/// most 18 digits, or a Float of at most 18 in all with no exponent,
+/// neither with a needless leading zero: where it ends, with [`FLOAT`] set
+/// for a Float, and its value - an `i64`'s bits, or an `f64`'s. `(0, 0)`
+/// for any other number, which [`Parser::number`] reads, or refuses.
+///
+/// Most numbers of a document are plain, and this reads one in registers
+/// and answers in two, failing nothing, where the general reader keeps a
+/// frame with room for an error. Its Float is the general reader's: the
+/// same digits, the same exponent, the same conversion.
+#[inline(never)]
+fn plain_number(s: &[u8], pos: usize) -> (usize, u64) {
+    let negative = s.get(pos) == Some(&b'-');
+    let first = pos + usize::from(negative);
+    let (mut i, mut mantissa) = (first, 0u64);
+    let whole = scan_digits(s, &mut i, &mut mantissa);
+    if whole == 0 || whole > 18 || (whole > 1 && s.get(first) == Some(&b'0')) {
+        return (0, 0);
+    }
+    match s.get(i) {
+        Some(b'.') => {
+            i += 1;
+            let frac = scan_digits(s, &mut i, &mut mantissa);
+            if frac == 0 || whole + frac > 18 || matches!(s.get(i), Some(b'e' | b'E')) {
+                return (0, 0);
+            }
+            /* At most 18 digits, so the mantissa is exact and `frac` small. */
+            let exponent = -i64::try_from(frac).unwrap_or(0);
+            let d = crate::eisel_lemire::s2d(exponent, mantissa, negative);
+            (i | FLOAT, d.to_bits())
+        }
+        Some(b'e' | b'E') => (0, 0),
+        _ => {
+            /* Below 10^18, so an `i64` holds it and its negation. */
+            let v = i64::try_from(mantissa).unwrap_or(0);
+            (i, (if negative { -v } else { v }).cast_unsigned())
+        }
+    }
+}
+
+/// The run of digits of `s` at `*i`, added to `acc` (wrapping, as the json
+/// gem's: a run too long for it is read again from its text), `*i` left
+/// past it: how many there were.
+///
+/// Eight bytes at a time, as the json gem reads them (Lemire's "parsing
+/// eight digits"): one test says whether all eight are digits, or how many
+/// of the first are, and eight are valued with three multiplies.
+#[inline(always)]
+fn scan_digits(s: &[u8], i: &mut usize, acc: &mut u64) -> usize {
+    const ALL: u64 = 0x3333_3333_3333_3333;
+    const HI: u64 = 0xF0F0_F0F0_F0F0_F0F0;
+    let from = *i;
+    while let Some(chunk) = s.get(*i..*i + 8) {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(chunk);
+        let w = u64::from_le_bytes(b);
+        /* A byte is a digit when its high nibble is 3 and adding 6 leaves
+         * it 3. */
+        let m = (w & HI) | ((w.wrapping_add(0x0606_0606_0606_0606) & HI) >> 4);
+        if m == ALL {
+            *acc = acc.wrapping_mul(100_000_000).wrapping_add(eight_digits(w));
+            *i += 8;
+            continue;
+        }
+        /* The first `n` are digits, fewer than eight: moved to the end of a
+         * word whose start is filled with '0's, they are valued as eight,
+         * with no multiply a digit. */
+        let n = (m ^ ALL).trailing_zeros() / 8;
+        if n > 0 {
+            let x = (w << (64 - 8 * n)) | (0x3030_3030_3030_3030 >> (8 * n));
+            let scale = POW10.get(n as usize).copied().unwrap_or(1);
+            *acc = acc.wrapping_mul(scale).wrapping_add(eight_digits(x));
+            *i += n as usize;
+        }
+        return *i - from;
+    }
+    /* Fewer than eight bytes of input left. */
+    while let Some(&d) = s.get(*i) {
+        if !d.is_ascii_digit() {
+            break;
+        }
+        *acc = acc.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
+        *i += 1;
+    }
+    *i - from
+}
+
+/// The value of eight ASCII digits loaded little-endian, the first lowest.
+#[inline(always)]
+fn eight_digits(w: u64) -> u64 {
+    const MASK: u64 = 0x0000_00FF_0000_00FF;
+    const MUL1: u64 = 0x000F_4240_0000_0064; // 100 + (1_000_000 << 32)
+    const MUL2: u64 = 0x0000_2710_0000_0001; // 1 + (10_000 << 32)
+    let v = w.wrapping_sub(0x3030_3030_3030_3030);
+    let v = v.wrapping_mul(10).wrapping_add(v >> 8);
+    ((v & MASK).wrapping_mul(MUL1)).wrapping_add(((v >> 16) & MASK).wrapping_mul(MUL2)) >> 32
+}
+
+const POW10: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
 
 /// The input's bytes between offsets `a` and `b`.
 #[inline]
@@ -992,10 +1203,6 @@ fn span_bytes(s: &[u8], a: u32, b: u32) -> &[u8] {
 
 /// Why an object was not read: an error, or a duplicate key found in a
 /// batch, whose name a second, pair-by-pair read finds.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Nupur's Error holds its message inline, so it is never boxed"
-)]
 enum ObjectError {
     Dup,
     Failed(Error),
@@ -1033,12 +1240,21 @@ const STRING_END_CONTROLS_ALLOWED: crate::bytes::ByteSet =
 /// body, or `s.len()`: sixteen bytes at a time (Nupur's `bytes::find`).
 #[inline]
 fn plain_run(s: &[u8], i: usize, controls: bool) -> usize {
-    let set = if controls {
-        &STRING_END
+    /* Each scan named with its set, so each is compiled for its bytes: a
+     * set chosen here and handed on is tested for every way a set can be,
+     * each block. */
+    if controls {
+        crate::bytes::find(s, i, &STRING_END)
     } else {
-        &STRING_END_CONTROLS_ALLOWED
-    };
-    crate::bytes::find(s, i, set)
+        crate::bytes::find(s, i, &STRING_END_CONTROLS_ALLOWED)
+    }
+}
+
+/// [`plain_run`], as a function of its own: registers in, an index out, for
+/// the scan every string starts with.
+#[inline(never)]
+fn plain_end(s: &[u8], i: usize, controls: bool) -> usize {
+    plain_run(s, i, controls)
 }
 
 /// Where a decoded string's bytes are.
@@ -1058,9 +1274,14 @@ enum Text {
 /// a fifth of twitter.json's keys). It lives in the parser, on the stack of
 /// the `parse` call, where the GC sees the values; a key past `MAX_KEY`
 /// bytes is not kept.
+///
+/// Its entries are a `nupur::stack::Table`'s, made without clearing them,
+/// each read only once written.
 struct KeyCache {
-    spans: [(u32, u32); SLOTS],
-    keys: [Option<Key>; SLOTS],
+    /// A key's bytes' offsets in the input, and the key, typed as made: a
+    /// hit reads nothing of the object. `None` for a key seen once and not
+    /// made here: the machine made it, with its Hash.
+    entries: nupur::stack::Table<(u32, u32, Option<Key>), SLOTS>,
 }
 
 const SET_BITS: u32 = 7;
@@ -1070,73 +1291,146 @@ const MAX_KEY: usize = 48;
 impl KeyCache {
     fn new() -> KeyCache {
         KeyCache {
-            spans: [(0, 0); SLOTS],
-            keys: [None; SLOTS],
+            entries: nupur::stack::Table::new(),
         }
     }
 
-    /// The first slot of the set `bytes` falls in: FNV-1a, its top bits
-    /// taken after a multiply, which spreads keys that differ in their last
-    /// byte alone.
+    /// The first slot of the set the key at `a..b` of the input `s` falls
+    /// in: its first and last eight bytes (the first alone, masked to its
+    /// length, for a shorter key) and its length, multiplied once, the top
+    /// bits taken. A hash of every byte is a multiply a byte, each waiting
+    /// on the last: it took longer than the rest of a lookup.
     #[inline]
-    fn set(bytes: &[u8]) -> usize {
-        let mut h: u32 = 0x811c_9dc5;
-        for &b in bytes {
-            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-        }
-        let set = h.wrapping_mul(0x9e37_79b1) >> (32 - SET_BITS);
-        usize::try_from(set).unwrap_or(0) * 2
-    }
-
-    /// Whether the entry `i` is the key `bytes` of the input `s`.
-    #[inline]
-    fn holds(&self, i: usize, s: &[u8], bytes: &[u8]) -> bool {
-        let Some(&(ca, cb)) = self.spans.get(i) else {
-            return false;
+    fn set(s: &[u8], a: usize, b: usize) -> usize {
+        let len = b - a;
+        let word = |at: usize| -> u64 {
+            let mut w = [0u8; 8];
+            match s.get(at..at + 8) {
+                Some(c) => w.copy_from_slice(c),
+                /* Near the input's end: as much as there is. */
+                None => {
+                    let rest = s.get(at..).unwrap_or_default();
+                    w.iter_mut().zip(rest).for_each(|(d, &c)| *d = c);
+                }
+            }
+            u64::from_le_bytes(w)
         };
+        let first = word(a);
+        let h = if len >= 8 {
+            first ^ word(b - 8).rotate_left(29)
+        } else {
+            first & (u64::MAX >> (64 - 8 * len))
+        };
+        let h = (h ^ len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        usize::try_from(h >> (64 - SET_BITS)).unwrap_or(0) * 2
+    }
+
+    /// The key at entry `i`, if it is the key of `n` bytes at `a` of the
+    /// input `s`.
+    #[inline(always)]
+    fn holds(&self, i: usize, s: &[u8], a: usize, n: usize) -> Option<Option<Key>> {
+        let (ca, cb, k) = self.entries.get(i)?;
         let (Ok(ca), Ok(cb)) = (usize::try_from(ca), usize::try_from(cb)) else {
-            return false;
-        };
-        cb - ca == bytes.len() && s.get(ca..cb) == Some(bytes)
-    }
-
-    #[inline]
-    fn get(&mut self, s: &[u8], a: usize, b: usize) -> Option<Key> {
-        let bytes = s.get(a..b)?;
-        if bytes.is_empty() || bytes.len() > MAX_KEY {
             return None;
-        }
-        let i = Self::set(bytes);
-        if self.holds(i, s, bytes) {
-            return *self.keys.get(i)?;
-        }
-        if self.holds(i + 1, s, bytes) {
-            /* Used last now: first in its set. */
-            self.spans.swap(i, i + 1);
-            self.keys.swap(i, i + 1);
-            return *self.keys.get(i)?;
-        }
-        None
+        };
+        (cb - ca == n && same_bytes(s, ca, a, n)).then_some(k)
     }
 
+    /// What the cache holds of the key at `a..b` of the input `s`. The
+    /// set's first entry - the key used last, most often this one - is
+    /// looked at here, in the caller; its second out of line.
+    #[inline(always)]
+    fn get(&mut self, s: &[u8], a: usize, b: usize) -> Found {
+        let n = b.wrapping_sub(a);
+        if n == 0 || n > MAX_KEY || b > s.len() {
+            return Found::Miss(NO_SET);
+        }
+        let i = Self::set(s, a, b);
+        match self.holds(i, s, a, n) {
+            Some(Some(k)) => Found::Key(k),
+            Some(None) => Found::Seen(i),
+            None => self.get_second(i, s, a, n),
+        }
+    }
+
+    #[inline(never)]
+    fn get_second(&mut self, i: usize, s: &[u8], a: usize, n: usize) -> Found {
+        match self.holds(i + 1, s, a, n) {
+            Some(k) => {
+                /* Used last now: first in its set. */
+                self.entries.swap(i, i + 1);
+                match k {
+                    Some(k) => Found::Key(k),
+                    None => Found::Seen(i),
+                }
+            }
+            None => Found::Miss(i),
+        }
+    }
+
+    /// The key of the entry `i`, which [`get`](Self::get) found seen.
     #[inline]
-    fn put(&mut self, s: &[u8], a: usize, b: usize, key: Key) {
-        let Some(bytes) = s.get(a..b) else { return };
-        if bytes.is_empty() || bytes.len() > MAX_KEY {
+    fn fill(&mut self, i: usize, key: Key) {
+        if let Some((ca, cb, _)) = self.entries.get(i) {
+            self.entries.set(i, (ca, cb, Some(key)));
+        }
+    }
+
+    /// Keep the key at `a..b` of the input, first in the set `i` that
+    /// [`get`](Self::get) missed it in ([`NO_SET`]: a key not kept).
+    #[inline]
+    fn put(&mut self, i: usize, a: usize, b: usize, key: Option<Key>) {
+        if i == NO_SET {
             return;
         }
         let (Ok(ca), Ok(cb)) = (u32::try_from(a), u32::try_from(b)) else {
             return;
         };
-        let i = Self::set(bytes);
         /* The set's first entry moves second, its second is dropped. */
-        self.spans.swap(i, i + 1);
-        self.keys.swap(i, i + 1);
-        if let (Some(span), Some(k)) = (self.spans.get_mut(i), self.keys.get_mut(i)) {
-            *span = (ca, cb);
-            *k = Some(key);
-        }
+        self.entries.swap(i, i + 1);
+        self.entries.set(i, (ca, cb, key));
     }
+}
+
+/// The set of a key the cache does not keep: empty, or past `MAX_KEY`.
+const NO_SET: usize = usize::MAX;
+
+/// Whether the `n` bytes of `s` at `x` and at `y` are the same: compared a
+/// word at a time, the last word the one that ends at the key's end -
+/// `memcmp` was a call a key. A key shorter than a word is one masked
+/// word, or a slice where the input ends within it.
+#[inline(always)]
+fn same_bytes(s: &[u8], x: usize, y: usize, n: usize) -> bool {
+    let word = |at: usize| -> Option<u64> {
+        let c: [u8; 8] = s.get(at..at + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(c))
+    };
+    if n >= 8 {
+        let mut k = 0;
+        while k + 8 < n {
+            if word(x + k) != word(y + k) {
+                return false;
+            }
+            k += 8;
+        }
+        let (p, q) = (word(x + n - 8), word(y + n - 8));
+        return p.is_some() && p == q;
+    }
+    match (word(x), word(y)) {
+        (Some(p), Some(q)) => (p ^ q) & ((1u64 << (8 * n)) - 1) == 0,
+        _ => s.get(x..x + n) == s.get(y..y + n),
+    }
+}
+
+/// What the key cache holds of a key.
+#[derive(Clone, Copy)]
+enum Found {
+    /// The key, made.
+    Key(Key),
+    /// That it was seen, at this entry, and not made here.
+    Seen(usize),
+    /// Nothing: it would go in this set ([`NO_SET`] when it is not kept).
+    Miss(usize),
 }
 
 #[derive(Clone, Copy)]

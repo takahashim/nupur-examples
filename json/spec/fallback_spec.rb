@@ -102,6 +102,21 @@ RSpec.describe "NupurJSON.generate outside strict mode" do
     expect(NupurJSON.generate(a)).to eq(JSON.generate(b))
   end
 
+  it "asks an Array of Hashes again at each Hash, a to_json in one changing those after it" do
+    make = lambda do
+      a = [{ "x" => nil }, { "y" => 1 }, { "z" => 2 }, { "w" => 3 }]
+      a[0]["x"] = Class.new { define_method(:to_json) { |*| a.delete_at(2); a[1] = { "n" => 9 }; a << [5]; "0" } }.new
+      a
+    end
+    expect(NupurJSON.generate(make.call)).to eq(JSON.generate(make.call))
+    clear = lambda do
+      a = [{ "x" => nil }, { "y" => 1 }, { "z" => 2 }]
+      a[0]["x"] = Class.new { define_method(:to_json) { |*| a.clear; "0" } }.new
+      a
+    end
+    expect(NupurJSON.generate(clear.call)).to eq(JSON.generate(clear.call))
+  end
+
   it "stops a cycle through to_json at max_nesting, by the depth it hands on" do
     # The cycle runs through json's own Array#to_json, so json's generator is
     # the one that meets the limit: the depth in the state it was handed

@@ -136,7 +136,8 @@ fn appended(ruby: &Ruby, tape: &Tape, container: usize, k: Value) -> Result<Chan
 /// the tape recorded as it is written.
 pub(crate) fn value_tape(ruby: &Ruby, value: Value) -> Result<Tape, Error> {
     let opts = crate::generate::Options::default();
-    let mut g = crate::generate::Generator::recording(ruby, &opts);
+    let mut keys = crate::generate::KeyCache::new(ruby);
+    let mut g = crate::generate::Generator::recording(ruby, &opts, &mut keys);
     g.value(value)?;
     g.finish_tape()
 }
