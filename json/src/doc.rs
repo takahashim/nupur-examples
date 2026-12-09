@@ -27,13 +27,15 @@ const RELEASE_AT: usize = 64 * 1024;
 
 /// `NupurJSON.load(src, gvl: true)`: the tape, wrapped. With `gvl: false`
 /// the source is copied and parsed with the GVL released.
+static GVL: nupur::args::Keyword = nupur::args::Keyword::new(c"gvl");
+
 pub fn load(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let a = nupur::args::scan(ruby, args, nupur::args::Shape::with_keywords(1, 0))?;
     let source = nupur::args::string_arg(a.required(0))?;
     /* `gvl:` true keeps the GVL, false releases it; by default a source
      * of RELEASE_AT bytes or more is parsed with it released. */
-    let kw = nupur::args::Kwargs::from_scan(a.keywords()).only(ruby, &["gvl"])?;
-    let gvl = kw.value(ruby, "gvl")?;
+    let kw = nupur::args::Kwargs::from_scan(a.keywords()).only(ruby, [&GVL])?;
+    let gvl = kw.value(&GVL)?;
     if !source.reads_as_utf8_bytes() {
         return Err(parser_error("load takes a valid UTF-8 String"));
     }

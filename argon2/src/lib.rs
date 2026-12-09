@@ -26,7 +26,7 @@
 
 use argon2::password_hash::phc::{ParamsString, Salt};
 use argon2::{Params, PasswordHash, Version, ARGON2ID_IDENT};
-use nupur::args::{integer_arg, scan, string_arg, Known, Kwargs, Shape};
+use nupur::args::{integer_arg, scan, string_arg, Keyword, Known, Kwargs, Shape};
 use nupur::rb::{prelude::*, Builtin, Error, ExceptionClass, RbConst, Ruby, Value};
 use nupur::string::ReadError;
 use nupur::{function, rb};
@@ -52,16 +52,26 @@ pub(crate) fn no_memory() -> Error {
 
 /// The keywords `hash` takes. Any other is `ArgumentError`, as Ruby's own
 /// keywords are: a misspelt cost must not quietly fall back to the default.
-const HASH_KEYWORDS: [&str; 5] = ["salt", "m_cost", "t_cost", "p_cost", "output_len"];
+static SALT: Keyword = Keyword::new(c"salt");
+static M_COST: Keyword = Keyword::new(c"m_cost");
+static T_COST: Keyword = Keyword::new(c"t_cost");
+static P_COST: Keyword = Keyword::new(c"p_cost");
+static OUTPUT_LEN: Keyword = Keyword::new(c"output_len");
+const HASH_KEYWORDS: [&Keyword; 5] = [&SALT, &M_COST, &T_COST, &P_COST, &OUTPUT_LEN];
 
 /// Keyword `name` as a `u32`, or `default` when absent. An Integer out of
 /// range - negative, or past `u32` - is `ArgumentError`; anything but an
 /// Integer is `TypeError`.
-fn u32_kw(ruby: &Ruby, kw: Known, name: &str, default: u32) -> Result<u32, Error> {
-    match kw.value(ruby, name)? {
+fn u32_kw(ruby: &Ruby, kw: &Known<5>, name: &'static Keyword, default: u32) -> Result<u32, Error> {
+    match kw.value(name)? {
         None => Ok(default),
         Some(v) => {
-            let out_of_range = || rb::error::arg_error(format_args!("{name} is out of range"));
+            let out_of_range = || {
+                rb::error::arg_error(format_args!(
+                    "{} is out of range",
+                    name.name().to_string_lossy()
+                ))
+            };
             /* to_u64's RangeError (negative, past u64) becomes the same
              * ArgumentError as a value past u32. */
             let n = match integer_arg(v)?.to_u64() {
@@ -101,13 +111,13 @@ pub(crate) fn phc_error(e: impl core::fmt::Display) -> Error {
 /// `hash(password, salt: nil, m_cost:, t_cost:, p_cost:, output_len:)`.
 fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     let a = scan(ruby, args, Shape::with_keywords(1, 0))?;
-    let kw = Kwargs::from_scan(a.keywords()).only(ruby, &HASH_KEYWORDS)?;
+    let kw = Kwargs::from_scan(a.keywords()).only(ruby, HASH_KEYWORDS)?;
     let password = Password::copy(string_arg(a.required(0))?)?;
 
-    let m_cost = u32_kw(ruby, kw, "m_cost", Params::DEFAULT_M_COST)?;
-    let t_cost = u32_kw(ruby, kw, "t_cost", Params::DEFAULT_T_COST)?;
-    let p_cost = u32_kw(ruby, kw, "p_cost", Params::DEFAULT_P_COST)?;
-    let output_len = match kw.value(ruby, "output_len")? {
+    let m_cost = u32_kw(ruby, &kw, &M_COST, Params::DEFAULT_M_COST)?;
+    let t_cost = u32_kw(ruby, &kw, &T_COST, Params::DEFAULT_T_COST)?;
+    let p_cost = u32_kw(ruby, &kw, &P_COST, Params::DEFAULT_P_COST)?;
+    let output_len = match kw.value(&OUTPUT_LEN)? {
         None => Params::DEFAULT_OUTPUT_LEN,
         /* Past usize is past the range below: the same ArgumentError. */
         Some(v) => match integer_arg(v)?.to_usize() {
@@ -126,7 +136,7 @@ fn hash(ruby: &Ruby, args: &[Value]) -> Result<Value, Error> {
     }
     /* A PHC `Salt` checks its own length (8..=48 bytes), before the work. */
     let mut drawn = [0u8; argon2::RECOMMENDED_SALT_LEN];
-    let given = match kw.value(ruby, "salt")? {
+    let given = match kw.value(&SALT)? {
         Some(v) => Some(nupur::string::read_bytes(string_arg(v)?)?),
         None => {
             getrandom::fill(&mut drawn).map_err(|_| {
