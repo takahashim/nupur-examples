@@ -47,11 +47,22 @@ These are on Makiri's branch `nupur-json-prereqs`.
 ## Open
 
 - **Text held UTF-8 by an invariant, not as a `&str`.** Nupur's
-  `utf8_str` now takes a `&str` and marks the String valid, so Ruby never
+  `utf8_str` takes a `&str` and marks the String valid, so Ruby never
   rescans it. This extension's text is a tape's bytes, UTF-8 by the tape's
-  own invariant: making a `&str` of them means validating them again (a
-  cost on every String) or `unsafe`, so it uses `utf8_str_trusting` and
-  Ruby scans when it needs to.
+  own invariant, so it uses `utf8_str_trusting` and Ruby scans when it
+  needs to (as the json gem's strings are).
+
+  Tried 2026-12-10, not kept: a `Utf8` proof type in the layer (made by a
+  check, a `&str`, or an `unsafe` word for a slice of validated text), with
+  `utf8_str_valid`, `utf8_strs_valid` and a machine `Op::Valid` marking
+  each String `7BIT` or `VALID`. It worked - the strings of twitter.json
+  read `ascii_only?` with the scan cost cut from 15.6% to 5.8% of
+  parse-and-walk - but the `is_ascii` scan it adds at each String costs
+  about 4% of twitter's parse (four alternating runs, always the same
+  sign), and a parse that nothing then asks the coderange of pays it for
+  nothing. Not worth it unless the parser's own string scan reports "all
+  ASCII" for free (a flag ORed in `plain_end`); then a `Utf8` carrying that
+  flag would be the way.
 
 ## The extension's to keep
 
