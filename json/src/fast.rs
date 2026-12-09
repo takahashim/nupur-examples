@@ -230,16 +230,21 @@ impl<'a, const V: usize> Parser<'a, V> {
         }
         self.check_depth(depth)?;
         let start = e.height;
+        /* Elements gathered before they go into the Array: as many as a
+         * quarter of the stack left, the rest left for what they nest. An
+         * Array extended by `BATCH` elements grew, and was copied, each few
+         * batches; gathered, a long one is made in a few steps. */
+        let limit = ((MSTACK - start) / 4).max(BATCH);
         let mut made = false;
         loop {
             self.skip_ws()?;
             self.fast_value(depth, e)?;
             let pending = e.height - start - usize::from(made);
-            if pending == BATCH {
+            if pending == limit {
                 e.op(if made {
-                    Op::ArrayExtend(count(BATCH))
+                    Op::ArrayExtend(count(limit))
                 } else {
-                    Op::Array(count(BATCH))
+                    Op::Array(count(limit))
                 })?;
                 made = true;
                 e.height = start + 1;
