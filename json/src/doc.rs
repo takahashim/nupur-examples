@@ -973,6 +973,8 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
     let members = nupur::rb::call::call_method(ruby, klass, "members", &[])?;
     let members = RArray::from_value(members)
         .ok_or_else(|| nupur::rb::error::type_error("members is not an Array"))?;
+    static NEW: nupur::rb::call::IdConst = nupur::rb::call::IdConst::new(c"new");
+    let new = NEW.get(ruby)?;
     let mut names: Vec<Vec<u8>> = Vec::new();
     for m in members.each() {
         let sym = nupur::rb::Symbol::from_value(m)
@@ -1044,7 +1046,7 @@ pub fn to_structs(ruby: &Ruby, this: Value, path: Value, klass: Value) -> Result
             dylint_lib = "nupur_lints",
             allow(runs_callers_ruby, reason = "a prototype: Struct.new / Data.new")
         )]
-        let obj = nupur::rb::call::call_method(ruby, klass, "new", &vals[..names.len().min(64)])?;
+        let obj = nupur::rb::call::call_method_id(klass, new, &vals[..names.len().min(64)])?;
         nupur::build::push(out, obj)?;
         i = end as usize;
     }
